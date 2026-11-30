@@ -170,42 +170,8 @@ jobs:
           echo "::add-mask::$WS"
           echo "::add-mask::$TOKEN"
 
-          # The client switches to this relay as soon as the command arrives.
-          # Do not publish it until the public edge accepts the session token.
-          echo "Waiting for the public relay to accept connections..."
-          if ! WS="$WS" SESSION_TOKEN="$TOKEN" CLIENT_DIR="$WORK/client" python3 - <<'PY'
-          import asyncio
-          import os
-          import sys
-
-          sys.path.insert(0, os.environ["CLIENT_DIR"])
-          from tunnel import open_websocket
-
-
-          async def main():
-              for _ in range(30):
-                  try:
-                      _reader, writer = await asyncio.wait_for(
-                          open_websocket(os.environ["WS"], os.environ["SESSION_TOKEN"]), 5
-                      )
-                  except Exception:
-                      await asyncio.sleep(1)
-                      continue
-                  writer.close()
-                  try:
-                      await writer.wait_closed()
-                  except Exception:
-                      pass
-                  return 0
-              return 1
-
-
-          raise SystemExit(asyncio.run(main()))
-          PY
-          then
-            echo "The public relay did not accept connections." >&2
-            exit 1
-          fi
+          # The client verifies the relay with retries before switching, so the
+          # command can be published as soon as the public URL exists.
 
           RAW="https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${GITHUB_SHA}"
           KEY="$(tr -d '\r\n' < "$WORK/vault.key")"
