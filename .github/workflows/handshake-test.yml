@@ -1,0 +1,55 @@
+name: Handshake test
+
+on:
+  workflow_dispatch:
+    inputs:
+      topic:
+        description: Test relay topic
+        required: true
+        type: string
+      nonce:
+        description: Test handshake nonce
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  handshake:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+
+      - name: Initialize test session
+        env:
+          WORK: ${{ runner.temp }}/handshake
+        run: |
+          set -euo pipefail
+          RELAY="$(python3 -c 'import json; print(json.load(open("site/config.json"))["relay"].rstrip("/"))')"
+          python3 -m tools.session --relay "$RELAY" init \
+            --work-dir "$WORK" \
+            --topic "${{ inputs.topic }}" \
+            --nonce "${{ inputs.nonce }}"
+          printf 'RELAY=%s\n' "$RELAY" >> "$GITHUB_ENV"
+
+      - name: Publish handshake artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: session-handshake
+          path: ${{ runner.temp }}/handshake/handshake.json
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Wait for the test key
+        env:
+          WORK: ${{ runner.temp }}/handshake
+        run: |
+          set -euo pipefail
+          python3 -m tools.session --relay "$RELAY" wait \
+            --work-dir "$WORK" --vault vault.bin --timeout 300
+          printf '%s\n' 'echo handshake-ok' > "$WORK/command.txt"
+          python3 -m tools.session --relay "$RELAY" publish-command \
+            --work-dir "$WORK" --command-file "$WORK/command.txt"
