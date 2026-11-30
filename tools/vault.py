@@ -369,7 +369,7 @@ def command_verify(args: argparse.Namespace) -> int:
     )
     if public_meta != vault_meta:
         raise VaultError("public metadata does not match the vault")
-    if "client.sh" not in files or "tunnel.py" not in files:
+    if not {"client.sh", "tunnel.py", "watch.py"}.issubset(files):
         raise VaultError("vault is missing required files")
     print(f"Vault verified ({len(files)} file(s)).")
     return 0

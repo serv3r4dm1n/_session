@@ -11,6 +11,7 @@ import argparse
 import base64
 import json
 import os
+import re
 import secrets
 import subprocess
 import sys
@@ -31,6 +32,8 @@ DEFAULT_RELAY = "https://ntfy.sh"
 POLL_SECONDS = 10
 MAX_ATTEMPTS = 50
 USER_AGENT = "secure-session/1"
+TOPIC_RE = re.compile(r"^[a-z0-9_-]{8,64}$")
+NONCE_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 
 
 class SessionError(Exception):
@@ -194,13 +197,26 @@ def rsa_decrypt(private_path: Path, ciphertext: bytes) -> bytes:
     return result.stdout
 
 
-def init_session(work_dir: Path, relay: str) -> str:
+def init_session(
+    work_dir: Path,
+    relay: str,
+    topic_override: str | None = None,
+    nonce: str | None = None,
+) -> str:
     work_dir.mkdir(parents=True, exist_ok=True)
     try:
         os.chmod(work_dir, 0o700)
     except OSError:
         pass
-    topic = secrets.token_hex(16)
+    topic = (topic_override or "").strip()
+    if topic:
+        if not TOPIC_RE.fullmatch(topic):
+            raise SessionError("invalid session topic")
+    else:
+        topic = secrets.token_hex(16)
+    nonce = (nonce or "").strip()
+    if nonce and not NONCE_RE.fullmatch(nonce):
+        raise SessionError("invalid handshake nonce")
     (work_dir / "topic").write_text(topic + "\n", encoding="utf-8")
     (work_dir / "relay").write_text(relay + "\n", encoding="utf-8")
     (work_dir / "started").write_text(str(int(time.time())) + "\n", encoding="utf-8")
@@ -208,6 +224,17 @@ def init_session(work_dir: Path, relay: str) -> str:
     public_b64, public_url = rsa_generate(private_path)
     (work_dir / "public.b64").write_text(public_b64 + "\n", encoding="utf-8")
     (work_dir / "public.url").write_text(public_url + "\n", encoding="utf-8")
+    if nonce:
+        handshake = {
+            "format": "secure-session-handshake",
+            "version": 1,
+            "topic": topic,
+            "nonce": nonce,
+            "public_key": public_url,
+        }
+        (work_dir / "handshake.json").write_text(
+            json.dumps(handshake, separators=(",", ":")) + "\n", encoding="utf-8"
+        )
     publish(topic, {"t": "pub", "v": 1, "key": public_b64}, relay)
     status_best_effort(topic, {"t": "status", "v": 1, "state": "waiting"}, relay)
     return topic
@@ -308,6 +335,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     init = sub.add_parser("init", help="create a session and publish its public key")
     init.add_argument("--work-dir", required=True)
+    init.add_argument("--topic", help="relay topic chosen by an automatic client")
+    init.add_argument("--nonce", help="handshake nonce chosen by an automatic client")
 
     wait = sub.add_parser("wait", help="wait for the browser to unlock the vault")
     wait.add_argument("--work-dir", required=True)
@@ -332,7 +361,7 @@ def main() -> int:
     relay = relay_for(work_dir, args.relay)
     try:
         if args.action == "init":
-            topic = init_session(work_dir, relay)
+            topic = init_session(work_dir, relay, args.topic, args.nonce)
             print(f"Session initialized: {topic}")
         elif args.action == "wait":
             wait_for_key(work_dir, Path(args.vault), args.timeout, relay)

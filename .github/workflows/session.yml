@@ -2,6 +2,15 @@ name: Secure session
 
 on:
   workflow_dispatch:
+    inputs:
+      topic:
+        description: Relay topic chosen by an automatic restart
+        required: false
+        type: string
+      nonce:
+        description: Handshake nonce chosen by an automatic restart
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -33,10 +42,19 @@ jobs:
         env:
           WORK: ${{ runner.temp }}/secure-session
           PAGES_URL_OVERRIDE: ${{ vars.PAGES_URL }}
+          SESSION_TOPIC: ${{ inputs.topic }}
+          SESSION_NONCE: ${{ inputs.nonce }}
         run: |
           set -euo pipefail
           RELAY="$(python3 -c 'import json; print(json.load(open("site/config.json"))["relay"].rstrip("/"))')"
-          python3 -m tools.session --relay "$RELAY" init --work-dir "$WORK"
+          args=(init --work-dir "$WORK")
+          if [[ -n "${SESSION_TOPIC:-}" ]]; then
+            args+=(--topic "$SESSION_TOPIC")
+          fi
+          if [[ -n "${SESSION_NONCE:-}" ]]; then
+            args+=(--nonce "$SESSION_NONCE")
+          fi
+          python3 -m tools.session --relay "$RELAY" "${args[@]}"
           TOPIC="$(tr -d '\r\n' < "$WORK/topic")"
           PUBLIC_URL="$(tr -d '\r\n' < "$WORK/public.url")"
           owner="${GITHUB_REPOSITORY%%/*}"
@@ -59,6 +77,16 @@ jobs:
             echo "The page is static and is not redeployed for this run. This job is waiting for the passphrase."
           } >> "$GITHUB_STEP_SUMMARY"
           echo "Waiting for password: $LINK"
+
+      - name: Publish automatic handshake
+        if: inputs.nonce != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: session-handshake
+          path: ${{ runner.temp }}/secure-session/handshake.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
 
       - name: Download cloudflared
         run: |
@@ -93,7 +121,7 @@ jobs:
               kill "$SERVER_PID" 2>/dev/null || true
               wait "$SERVER_PID" 2>/dev/null || true
             fi
-            rm -f "$WORK/vault.key" "$WORK/remote-command.txt" 2>/dev/null || true
+            rm -f "$WORK/vault.key" "$WORK/remote-command.json" 2>/dev/null || true
             exit "$status"
           }
           trap cleanup EXIT INT TERM
@@ -144,13 +172,34 @@ jobs:
 
           RAW="https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${GITHUB_SHA}"
           KEY="$(tr -d '\r\n' < "$WORK/vault.key")"
-          export RAW WS TOKEN KEY
-          python3 - > "$WORK/remote-command.txt" <<'PY'
-          import os, shlex
+          REPOSITORY="$GITHUB_REPOSITORY"
+          RUN_ID="$GITHUB_RUN_ID"
+          REF_NAME="$GITHUB_REF_NAME"
+          GH_USER="$GITHUB_REPOSITORY_OWNER"
+          export RAW WS TOKEN KEY REPOSITORY RUN_ID REF_NAME RELAY GH_USER
+          python3 - > "$WORK/remote-command.json" <<'PY'
+          import json, os, shlex
           raw = os.environ["RAW"]
           ws = os.environ["WS"]
           token = os.environ["TOKEN"]
           key = os.environ["KEY"]
+          repository = os.environ["REPOSITORY"]
+          run_id = os.environ["RUN_ID"]
+          ref_name = os.environ["REF_NAME"]
+          relay = os.environ["RELAY"]
+          gh_user = os.environ["GH_USER"]
+          environment = " ".join(
+              name + "=" + shlex.quote(value)
+              for name, value in (
+                  ("SESSION_VAULT_KEY", key),
+                  ("SESSION_REPOSITORY", repository),
+                  ("SESSION_RUN_ID", run_id),
+                  ("SESSION_REF", ref_name),
+                  ("SESSION_RELAY", relay),
+                  ("SESSION_GH_USER", gh_user),
+                  ("SESSION_WORKFLOW", "session.yml"),
+              )
+          )
           command = (
               "( set +e; D=\"${TMPDIR:-/tmp}/.s.$(date +%s).$$\"; "
               "umask 077; mkdir -p \"$D\" && chmod 700 \"$D\" && "
@@ -159,16 +208,27 @@ jobs:
               "printf '%s\\n' " + shlex.quote(key) + " > \"$D/k\" && "
               "python3 \"$D/v.py\" open --vault \"$D/v.bin\" --key-file \"$D/k\" --out \"$D\" && "
               "rm -f \"$D/v.py\" \"$D/v.bin\" \"$D/k\" && touch \"$D/.ephemeral\" && "
-              "bash \"$D/client.sh\" " + shlex.quote(ws) + " " + shlex.quote(token) + "; "
+              + environment + " bash \"$D/client.sh\" " + shlex.quote(ws) + " " + shlex.quote(token) + "; "
               "status=$?; rm -rf -- \"$D\"; exit \"$status\" )"
           )
-          print(command)
+          document = {
+              "format": "secure-session-command",
+              "version": 1,
+              "ws": ws,
+              "token": token,
+              "run_id": run_id,
+              "repository": repository,
+              "ref": ref_name,
+              "relay": relay,
+              "command": command,
+          }
+          print(json.dumps(document, separators=(",", ":")))
           PY
 
           python3 -m tools.session --relay "$RELAY" publish-command \
-            --work-dir "$WORK" --command-file "$WORK/remote-command.txt"
-          rm -f "$WORK/remote-command.txt" "$WORK/vault.key"
-          unset KEY RAW WS TOKEN
+            --work-dir "$WORK" --command-file "$WORK/remote-command.json"
+          rm -f "$WORK/remote-command.json" "$WORK/vault.key"
+          unset KEY RAW WS TOKEN REPOSITORY RUN_ID REF_NAME GH_USER
 
           {
             echo "## Session ready"

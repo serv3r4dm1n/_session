@@ -123,7 +123,18 @@ async function relayPublish(payload) {
 }
 
 async function showCommand(clear) {
-  const command = SessionCrypto.utf8Decode(clear).trim();
+  const text = SessionCrypto.utf8Decode(clear).trim();
+  let command = text;
+  // Automatic-session runs seal a JSON document so the local watcher can read
+  // the relay URL and token without parsing the shell command.
+  try {
+    const document = JSON.parse(text);
+    if (document && typeof document.command === 'string') {
+      command = document.command.trim();
+    }
+  } catch {
+    // Older sessions sealed the shell command directly.
+  }
   if (!command) throw new Error('The session command is empty.');
   document.getElementById('command').value = command;
   document.getElementById('command-panel').classList.remove('hidden');
