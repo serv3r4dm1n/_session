@@ -103,6 +103,8 @@ jobs:
         timeout-minutes: 360
         env:
           WORK: ${{ runner.temp }}/secure-session
+          CLOUDFLARE_TUNNEL_TOKEN: ${{ secrets.CLOUDFLARE_TUNNEL_TOKEN }}
+          SESSION_PUBLIC_URL: ${{ vars.SESSION_PUBLIC_URL }}
         run: |
           set -euo pipefail
           RELAY="${RELAY:?}"
@@ -147,23 +149,66 @@ jobs:
             exit 1
           fi
 
-          "$WORK/cloudflared" tunnel --url http://127.0.0.1:18081 --no-autoupdate \
-            >"$WORK/cloudflared.log" 2>&1 &
-          CF_PID=$!
+          # Prefer the authenticated named tunnel.  Its hostname is stable, so
+          # the client can reconnect without waiting for a new URL.  Fall back
+          # to a quick tunnel only when the tunnel token is not configured.
+          PUBLIC="${SESSION_PUBLIC_URL:-https://session.ycr2.de.eu.org}"
+          if [[ -n "${CLOUDFLARE_TUNNEL_TOKEN:-}" ]]; then
+            echo "::add-mask::$CLOUDFLARE_TUNNEL_TOKEN"
+            TUNNEL_TOKEN="$CLOUDFLARE_TUNNEL_TOKEN" "$WORK/cloudflared" tunnel \
+              --no-autoupdate --protocol http2 run \
+              >"$WORK/cloudflared.log" 2>&1 &
+            CF_PID=$!
 
-          PUBLIC=""
-          for _ in $(seq 1 90); do
-            PUBLIC="$(grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' "$WORK/cloudflared.log" | head -n1 || true)"
-            [[ -n "$PUBLIC" ]] && break
-            if ! kill -0 "$CF_PID" 2>/dev/null; then
-              break
+            READY=0
+            for _ in $(seq 1 120); do
+              if grep -q 'Registered tunnel connection' "$WORK/cloudflared.log"; then
+                READY=1
+                break
+              fi
+              if ! kill -0 "$CF_PID" 2>/dev/null; then
+                break
+              fi
+              sleep 1
+            done
+            if [[ "$READY" -ne 1 ]]; then
+              tail -n 50 "$WORK/cloudflared.log" >&2 || true
+              echo "The authenticated relay did not connect." >&2
+              exit 1
             fi
-            sleep 1
-          done
-          if [[ -z "$PUBLIC" ]]; then
-            sed -E 's#https://[a-z0-9-]+\.trycloudflare\.com#https://<redacted>#g' "$WORK/cloudflared.log" | tail -n 50 >&2 || true
-            echo "The public relay did not become ready." >&2
-            exit 1
+
+            READY=0
+            for _ in $(seq 1 120); do
+              CODE="$(curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 5 --max-time 10 "$PUBLIC/" || true)"
+              if [[ "$CODE" =~ ^[234][0-9][0-9]$ ]]; then
+                READY=1
+                break
+              fi
+              sleep 1
+            done
+            if [[ "$READY" -ne 1 ]]; then
+              echo "The authenticated relay is not reachable at $PUBLIC." >&2
+              exit 1
+            fi
+          else
+            "$WORK/cloudflared" tunnel --url http://127.0.0.1:18081 --no-autoupdate \
+              >"$WORK/cloudflared.log" 2>&1 &
+            CF_PID=$!
+
+            PUBLIC=""
+            for _ in $(seq 1 90); do
+              PUBLIC="$(grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' "$WORK/cloudflared.log" | head -n1 || true)"
+              [[ -n "$PUBLIC" ]] && break
+              if ! kill -0 "$CF_PID" 2>/dev/null; then
+                break
+              fi
+              sleep 1
+            done
+            if [[ -z "$PUBLIC" ]]; then
+              sed -E 's#https://[a-z0-9-]+\.trycloudflare\.com#https://<redacted>#g' "$WORK/cloudflared.log" | tail -n 50 >&2 || true
+              echo "The public relay did not become ready." >&2
+              exit 1
+            fi
           fi
 
           WS="wss://${PUBLIC#https://}/session"
