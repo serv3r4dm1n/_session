@@ -28,7 +28,7 @@ except ImportError:  # running as a plain script
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import vault  # type: ignore[no-redef]
 
-DEFAULT_RELAY = "https://ntfy.sh"
+DEFAULT_RELAY = "https://ntfy.envs.net"
 POLL_SECONDS = 10
 MAX_ATTEMPTS = 50
 USER_AGENT = "secure-session/1"
