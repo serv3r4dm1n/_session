@@ -128,6 +128,7 @@ jobs:
           }
           trap cleanup EXIT INT TERM
 
+          echo "Waiting for password: $LINK"
           python3 -m tools.session --relay "$RELAY" wait \
             --work-dir "$WORK" --vault vault.bin --timeout 1800
 
