@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       topic:
-        description: Relay topic chosen by an automatic restart
+        description: Session id chosen by an automatic restart
         required: false
         type: string
       nonce:
@@ -38,15 +38,24 @@ jobs:
             exit 1
           fi
 
+      - name: Download cloudflared
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/secure-session"
+          mkdir -p "$WORK"
+          chmod 700 "$WORK"
+          curl --retry 3 --connect-timeout 10 --max-time 120 -fsSL \
+            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 \
+            -o "$WORK/cloudflared"
+          chmod 700 "$WORK/cloudflared"
+
       - name: Initialize waiting session
         env:
           WORK: ${{ runner.temp }}/secure-session
-          PAGES_URL_OVERRIDE: ${{ vars.PAGES_URL }}
           SESSION_TOPIC: ${{ inputs.topic }}
           SESSION_NONCE: ${{ inputs.nonce }}
         run: |
           set -euo pipefail
-          RELAY="$(python3 -c 'import json; print(json.load(open("site/config.json"))["relay"].rstrip("/"))')"
           args=(init --work-dir "$WORK")
           if [[ -n "${SESSION_TOPIC:-}" ]]; then
             args+=(--topic "$SESSION_TOPIC")
@@ -54,9 +63,113 @@ jobs:
           if [[ -n "${SESSION_NONCE:-}" ]]; then
             args+=(--nonce "$SESSION_NONCE")
           fi
-          python3 -m tools.session --relay "$RELAY" "${args[@]}"
+          python3 -m tools.session "${args[@]}"
+
+      - name: Start direct handshake and public tunnel
+        timeout-minutes: 10
+        env:
+          WORK: ${{ runner.temp }}/secure-session
+          PAGES_URL_OVERRIDE: ${{ vars.PAGES_URL }}
+          CLOUDFLARE_TUNNEL_TOKEN: ${{ secrets.CLOUDFLARE_TUNNEL_TOKEN }}
+          SESSION_PUBLIC_URL: ${{ vars.SESSION_PUBLIC_URL }}
+        run: |
+          set -euo pipefail
+          rm -f "$WORK/server.pid" "$WORK/cloudflared.pid" "$WORK/tunnel.pid"
+
+          nohup python3 -m tools.session serve \
+            --work-dir "$WORK" --vault vault.bin \
+            --port 18081 --tunnel-port 18082 --timeout 1800 \
+            </dev/null >"$WORK/server.log" 2>&1 &
+          SERVER_PID=$!
+          printf '%s\n' "$SERVER_PID" > "$WORK/server.pid"
+
+          READY=0
+          for _ in $(seq 1 30); do
+            if curl -fsS --connect-timeout 2 --max-time 5 \
+              http://127.0.0.1:18081/healthz >/dev/null 2>&1; then
+              READY=1
+              break
+            fi
+            if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+          if [[ "$READY" -ne 1 ]]; then
+            tail -n 50 "$WORK/server.log" >&2 || true
+            echo "The handshake server failed to start." >&2
+            exit 1
+          fi
+
+          PUBLIC="${SESSION_PUBLIC_URL:-https://session.ycr2.de.eu.org}"
+          PUBLIC="${PUBLIC%/}"
+          if [[ -n "${CLOUDFLARE_TUNNEL_TOKEN:-}" ]]; then
+            echo "::add-mask::$CLOUDFLARE_TUNNEL_TOKEN"
+            nohup env TUNNEL_TOKEN="$CLOUDFLARE_TUNNEL_TOKEN" "$WORK/cloudflared" tunnel \
+              --no-autoupdate --protocol http2 run \
+              </dev/null >"$WORK/cloudflared.log" 2>&1 &
+            CF_PID=$!
+            printf '%s\n' "$CF_PID" > "$WORK/cloudflared.pid"
+
+            READY=0
+            for _ in $(seq 1 120); do
+              if grep -q 'Registered tunnel connection' "$WORK/cloudflared.log"; then
+                READY=1
+                break
+              fi
+              if ! kill -0 "$CF_PID" 2>/dev/null; then
+                break
+              fi
+              sleep 1
+            done
+            if [[ "$READY" -ne 1 ]]; then
+              tail -n 50 "$WORK/cloudflared.log" >&2 || true
+              echo "The authenticated tunnel did not connect." >&2
+              exit 1
+            fi
+          else
+            nohup "$WORK/cloudflared" tunnel --url http://127.0.0.1:18081 --no-autoupdate \
+              </dev/null >"$WORK/cloudflared.log" 2>&1 &
+            CF_PID=$!
+            printf '%s\n' "$CF_PID" > "$WORK/cloudflared.pid"
+
+            PUBLIC=""
+            for _ in $(seq 1 90); do
+              PUBLIC="$(grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' "$WORK/cloudflared.log" | head -n1 || true)"
+              [[ -n "$PUBLIC" ]] && break
+              if ! kill -0 "$CF_PID" 2>/dev/null; then
+                break
+              fi
+              sleep 1
+            done
+            if [[ -z "$PUBLIC" ]]; then
+              sed -E 's#https://[a-z0-9-]+\.trycloudflare\.com#https://<redacted>#g' "$WORK/cloudflared.log" | tail -n 50 >&2 || true
+              echo "The public tunnel did not become ready." >&2
+              exit 1
+            fi
+          fi
+
+          READY=0
+          for _ in $(seq 1 120); do
+            if curl -fsS --connect-timeout 5 --max-time 10 \
+              "$PUBLIC/healthz" 2>/dev/null | grep -q '"ok":true'; then
+              READY=1
+              break
+            fi
+            sleep 1
+          done
+          if [[ "$READY" -ne 1 ]]; then
+            tail -n 50 "$WORK/cloudflared.log" >&2 || true
+            tail -n 50 "$WORK/server.log" >&2 || true
+            echo "The public handshake endpoint is not reachable at $PUBLIC." >&2
+            exit 1
+          fi
+
+          PUBLIC="$(python3 -m tools.session set-url --work-dir "$WORK" --url "$PUBLIC")"
+          printf '%s\n' "$PUBLIC" > "$WORK/public-url"
+          ENDPOINT_QUERY="$(python3 -c 'import sys,urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$PUBLIC")"
           TOPIC="$(tr -d '\r\n' < "$WORK/topic")"
-          PUBLIC_URL="$(tr -d '\r\n' < "$WORK/public.url")"
+          PUBLIC_KEY="$(tr -d '\r\n' < "$WORK/public.url")"
           owner="${GITHUB_REPOSITORY%%/*}"
           repo="${GITHUB_REPOSITORY#*/}"
           if [[ -n "${PAGES_URL_OVERRIDE:-}" ]]; then
@@ -64,9 +177,8 @@ jobs:
           else
             PAGES_URL="https://$(printf '%s' "$owner" | tr '[:upper:]' '[:lower:]').github.io/$(printf '%s' "$repo" | tr '[:upper:]' '[:lower:]')/"
           fi
-          LINK="${PAGES_URL}#s=${TOPIC}&k=${PUBLIC_URL}"
-          printf 'LINK=%s\n' "$LINK" >> "$GITHUB_ENV"
-          printf 'RELAY=%s\n' "$RELAY" >> "$GITHUB_ENV"
+          LINK="${PAGES_URL}#s=${TOPIC}&k=${PUBLIC_KEY}&u=${ENDPOINT_QUERY}"
+          printf '%s\n' "$LINK" > "$WORK/link"
           {
             echo "## Waiting for password"
             echo
@@ -88,136 +200,95 @@ jobs:
           overwrite: true
           retention-days: 1
 
-      - name: Download cloudflared
-        run: |
-          set -euo pipefail
-          WORK="$RUNNER_TEMP/secure-session"
-          mkdir -p "$WORK"
-          chmod 700 "$WORK"
-          curl --retry 3 --connect-timeout 10 --max-time 120 -fsSL \
-            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 \
-            -o "$WORK/cloudflared"
-          chmod 700 "$WORK/cloudflared"
-
       - name: Run session
         timeout-minutes: 360
         env:
           WORK: ${{ runner.temp }}/secure-session
-          CLOUDFLARE_TUNNEL_TOKEN: ${{ secrets.CLOUDFLARE_TUNNEL_TOKEN }}
-          SESSION_PUBLIC_URL: ${{ vars.SESSION_PUBLIC_URL }}
         run: |
           set -euo pipefail
-          RELAY="${RELAY:?}"
-          LINK="${LINK:?}"
-          SERVER_PID=""
-          CF_PID=""
+          WORK="${WORK:?}"
+          LINK="$(tr -d '\r\n' < "$WORK/link")"
+          PUBLIC="$(tr -d '\r\n' < "$WORK/public-url")"
+          SERVER_PID="$(cat "$WORK/server.pid")"
+          CF_PID="$(cat "$WORK/cloudflared.pid")"
+          TUNNEL_PID=""
 
           cleanup() {
             status=$?
             trap - EXIT INT TERM
-            if [[ -n "$CF_PID" ]]; then
-              kill "$CF_PID" 2>/dev/null || true
-              wait "$CF_PID" 2>/dev/null || true
-            fi
-            if [[ -n "$SERVER_PID" ]]; then
-              kill "$SERVER_PID" 2>/dev/null || true
-              wait "$SERVER_PID" 2>/dev/null || true
-            fi
+            for pid in "$TUNNEL_PID" "$SERVER_PID" "$CF_PID"; do
+              [[ -n "$pid" ]] || continue
+              kill "$pid" 2>/dev/null || true
+            done
             rm -f "$WORK/vault.key" "$WORK/remote-command.json" 2>/dev/null || true
             exit "$status"
           }
           trap cleanup EXIT INT TERM
 
           echo "Waiting for password: $LINK"
-          python3 -m tools.session --relay "$RELAY" wait \
-            --work-dir "$WORK" --vault vault.bin --timeout 1800
+          DEADLINE=$((SECONDS + 1800))
+          while [[ ! -s "$WORK/accepted" ]]; do
+            if [[ -f "$WORK/locked" ]]; then
+              echo "The session locked after too many passphrase attempts." >&2
+              exit 1
+            fi
+            if [[ -f "$WORK/timeout" ]]; then
+              echo "Timed out waiting for the passphrase." >&2
+              exit 1
+            fi
+            if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+              cat "$WORK/server.log" >&2 || true
+              echo "The handshake server stopped unexpectedly." >&2
+              exit 1
+            fi
+            if (( SECONDS >= DEADLINE )); then
+              echo "Timed out waiting for the passphrase." >&2
+              exit 1
+            fi
+            sleep 1
+          done
+          echo "Passphrase accepted."
 
           python3 tools/vault.py open \
             --vault vault.bin --key-file "$WORK/vault.key" --out "$WORK/client"
           chmod 700 "$WORK/client"
-          python3 -m tools.session --relay "$RELAY" status \
-            --work-dir "$WORK" --state starting || true
 
           TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
           echo "::add-mask::$TOKEN"
-          SESSION_TOKEN="$TOKEN" python3 "$WORK/client/tunnel.py" serve \
-            --port 18081 --path /session >"$WORK/server.log" 2>&1 &
-          SERVER_PID=$!
-          sleep 1
-          if ! kill -0 "$SERVER_PID" 2>/dev/null; then
-            cat "$WORK/server.log" >&2
+          SESSION_TOKEN="$TOKEN" nohup python3 "$WORK/client/tunnel.py" serve \
+            --port 18082 --path /session \
+            </dev/null >"$WORK/tunnel.log" 2>&1 &
+          TUNNEL_PID=$!
+          printf '%s\n' "$TUNNEL_PID" > "$WORK/tunnel.pid"
+
+          READY=0
+          for _ in $(seq 1 30); do
+            if python3 - <<'PY'
+          import socket
+          try:
+              with socket.create_connection(("127.0.0.1", 18082), 0.5):
+                  pass
+          except OSError:
+              raise SystemExit(1)
+          PY
+            then
+              READY=1
+              break
+            fi
+            if ! kill -0 "$TUNNEL_PID" 2>/dev/null; then
+              break
+            fi
+            sleep 0.5
+          done
+          if [[ "$READY" -ne 1 ]]; then
+            cat "$WORK/tunnel.log" >&2 || true
             echo "The session service failed to start." >&2
             exit 1
-          fi
-
-          # Prefer the authenticated named tunnel.  Its hostname is stable, so
-          # the client can reconnect without waiting for a new URL.  Fall back
-          # to a quick tunnel only when the tunnel token is not configured.
-          PUBLIC="${SESSION_PUBLIC_URL:-https://session.ycr2.de.eu.org}"
-          if [[ -n "${CLOUDFLARE_TUNNEL_TOKEN:-}" ]]; then
-            echo "::add-mask::$CLOUDFLARE_TUNNEL_TOKEN"
-            TUNNEL_TOKEN="$CLOUDFLARE_TUNNEL_TOKEN" "$WORK/cloudflared" tunnel \
-              --no-autoupdate --protocol http2 run \
-              >"$WORK/cloudflared.log" 2>&1 &
-            CF_PID=$!
-
-            READY=0
-            for _ in $(seq 1 120); do
-              if grep -q 'Registered tunnel connection' "$WORK/cloudflared.log"; then
-                READY=1
-                break
-              fi
-              if ! kill -0 "$CF_PID" 2>/dev/null; then
-                break
-              fi
-              sleep 1
-            done
-            if [[ "$READY" -ne 1 ]]; then
-              tail -n 50 "$WORK/cloudflared.log" >&2 || true
-              echo "The authenticated relay did not connect." >&2
-              exit 1
-            fi
-
-            READY=0
-            for _ in $(seq 1 120); do
-              CODE="$(curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 5 --max-time 10 "$PUBLIC/" || true)"
-              if [[ "$CODE" =~ ^[234][0-9][0-9]$ ]]; then
-                READY=1
-                break
-              fi
-              sleep 1
-            done
-            if [[ "$READY" -ne 1 ]]; then
-              echo "The authenticated relay is not reachable at $PUBLIC." >&2
-              exit 1
-            fi
-          else
-            "$WORK/cloudflared" tunnel --url http://127.0.0.1:18081 --no-autoupdate \
-              >"$WORK/cloudflared.log" 2>&1 &
-            CF_PID=$!
-
-            PUBLIC=""
-            for _ in $(seq 1 90); do
-              PUBLIC="$(grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' "$WORK/cloudflared.log" | head -n1 || true)"
-              [[ -n "$PUBLIC" ]] && break
-              if ! kill -0 "$CF_PID" 2>/dev/null; then
-                break
-              fi
-              sleep 1
-            done
-            if [[ -z "$PUBLIC" ]]; then
-              sed -E 's#https://[a-z0-9-]+\.trycloudflare\.com#https://<redacted>#g' "$WORK/cloudflared.log" | tail -n 50 >&2 || true
-              echo "The public relay did not become ready." >&2
-              exit 1
-            fi
           fi
 
           WS="wss://${PUBLIC#https://}/session"
           echo "::add-mask::$WS"
           echo "::add-mask::$TOKEN"
-
-          # The client verifies the relay with retries before switching, so the
-          # command can be published as soon as the public URL exists.
 
           RAW="https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${GITHUB_SHA}"
           KEY="$(tr -d '\r\n' < "$WORK/vault.key")"
@@ -225,7 +296,7 @@ jobs:
           RUN_ID="$GITHUB_RUN_ID"
           REF_NAME="$GITHUB_REF_NAME"
           GH_USER="$GITHUB_REPOSITORY_OWNER"
-          export RAW WS TOKEN KEY REPOSITORY RUN_ID REF_NAME RELAY GH_USER
+          export RAW WS TOKEN KEY REPOSITORY RUN_ID REF_NAME GH_USER
           python3 - > "$WORK/remote-command.json" <<'PY'
           import json, os, shlex
           raw = os.environ["RAW"]
@@ -235,7 +306,6 @@ jobs:
           repository = os.environ["REPOSITORY"]
           run_id = os.environ["RUN_ID"]
           ref_name = os.environ["REF_NAME"]
-          relay = os.environ["RELAY"]
           gh_user = os.environ["GH_USER"]
           environment = " ".join(
               name + "=" + shlex.quote(value)
@@ -244,7 +314,6 @@ jobs:
                   ("SESSION_REPOSITORY", repository),
                   ("SESSION_RUN_ID", run_id),
                   ("SESSION_REF", ref_name),
-                  ("SESSION_RELAY", relay),
                   ("SESSION_GH_USER", gh_user),
                   ("SESSION_WORKFLOW", "session.yml"),
               )
@@ -268,13 +337,12 @@ jobs:
               "run_id": run_id,
               "repository": repository,
               "ref": ref_name,
-              "relay": relay,
               "command": command,
           }
           print(json.dumps(document, separators=(",", ":")))
           PY
 
-          python3 -m tools.session --relay "$RELAY" publish-command \
+          python3 -m tools.session publish-command \
             --work-dir "$WORK" --command-file "$WORK/remote-command.json"
           rm -f "$WORK/remote-command.json" "$WORK/vault.key"
           unset KEY RAW WS TOKEN REPOSITORY RUN_ID REF_NAME GH_USER
@@ -286,11 +354,13 @@ jobs:
             echo
             echo "Keep this workflow running while the session is active. Cancel it to stop."
           } >> "$GITHUB_STEP_SUMMARY"
-          echo "Session ready. The encrypted command is published."
+          echo "Session ready. The encrypted command is stored for the session page."
 
-          while kill -0 "$SERVER_PID" 2>/dev/null && kill -0 "$CF_PID" 2>/dev/null; do
+          while kill -0 "$SERVER_PID" 2>/dev/null \
+            && kill -0 "$TUNNEL_PID" 2>/dev/null \
+            && kill -0 "$CF_PID" 2>/dev/null; do
             sleep 10
           done
           echo "The session stopped unexpectedly." >&2
-          tail -n 30 "$WORK/server.log" "$WORK/cloudflared.log" >&2 || true
+          tail -n 30 "$WORK/server.log" "$WORK/tunnel.log" "$WORK/cloudflared.log" >&2 || true
           exit 1

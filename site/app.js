@@ -2,22 +2,19 @@
 
 const COMMAND_FORMAT = 'secure-session-command';
 const COMMAND_DOMAIN = 'secure-session-command-v1\0';
-const POLL_MS = 8000;
-const FALLBACK_MS = 30000;
-const SSE_RETRY_MS = 15000;
+const POLL_MS = 2000;
+const RETRY_DELAY_MS = 800;
 
 let meta = null;
-let config = null;
 let topic = null;
+let endpoint = null;
 let publicKey = null;
 let vaultKey = null;
 let attemptId = null;
 let pollTimer = null;
-let eventSource = null;
 let refreshing = false;
 let unlocked = false;
 let runnerSeen = false;
-const seen = new Set();
 
 function status(message, kind = '') {
   const node = document.getElementById('status');
@@ -34,12 +31,33 @@ function setBusy(busy) {
   document.getElementById('password').disabled = busy;
 }
 
-async function fetchJson(url) {
+async function fetchJson(url, options = {}) {
   const response = await fetch(url, {
     cache: 'no-store', credentials: 'omit', referrerPolicy: 'no-referrer',
+    ...options,
   });
-  if (!response.ok) throw new Error(`Request failed (HTTP ${response.status}).`);
+  if (!response.ok) {
+    const error = new Error(`Request failed (HTTP ${response.status}).`);
+    error.status = response.status;
+    throw error;
+  }
   return response.json();
+}
+
+async function withRetry(action) {
+  let lastError = null;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      return await action();
+    } catch (error) {
+      lastError = error;
+      if (error.status && error.status < 500) throw error;
+      if (attempt < 2) {
+        await new Promise((resolve) => setTimeout(resolve, RETRY_DELAY_MS));
+      }
+    }
+  }
+  throw lastError || new Error('Request failed.');
 }
 
 function parseLink() {
@@ -56,7 +74,24 @@ function parseLink() {
   if (spki.length < 100 || spki.length > 1024) {
     throw new Error('This link has an invalid session key.');
   }
-  return { topic: value, publicKey: SessionCrypto.toBase64(spki) };
+  const rawEndpoint = params.get('u') || '';
+  let parsed;
+  try {
+    parsed = new URL(rawEndpoint);
+  } catch {
+    throw new Error('This link is missing its session endpoint. Open the link from the workflow run summary.');
+  }
+  if (
+    parsed.protocol !== 'https:' || parsed.username || parsed.password ||
+    parsed.search || parsed.hash || (parsed.pathname !== '/' && parsed.pathname !== '')
+  ) {
+    throw new Error('This link has an invalid session endpoint.');
+  }
+  return {
+    topic: value,
+    publicKey: SessionCrypto.toBase64(spki),
+    endpoint: parsed.origin,
+  };
 }
 
 function validateMeta(value) {
@@ -74,59 +109,28 @@ function validateMeta(value) {
   return value;
 }
 
-function validateConfig(value) {
-  if (!value || typeof value.relay !== 'string' || !value.relay.startsWith('https://')) {
-    throw new Error('This page has invalid relay settings.');
-  }
-  return { relay: value.relay.replace(/\/+$/, '') };
+function handshakeUrl(path, extra = {}) {
+  const params = new URLSearchParams({ s: topic, ...extra });
+  return `${endpoint}${path}?${params.toString()}`;
 }
 
-function messagePayload(row) {
-  if (!row || typeof row.message !== 'string') return null;
-  try {
-    const value = JSON.parse(row.message);
-    return value && typeof value === 'object' ? value : null;
-  } catch {
-    return null;
-  }
+async function handshakeGet(path, extra = {}) {
+  return fetchJson(handshakeUrl(path, extra));
 }
 
-async function relayMessages() {
-  const response = await fetch(
-    `${config.relay}/${encodeURIComponent(topic)}/json?poll=1&since=all`,
-    { cache: 'no-store', credentials: 'omit', referrerPolicy: 'no-referrer' },
-  );
-  if (response.status === 404) return [];
-  if (!response.ok) throw new Error(`Relay request failed (HTTP ${response.status}).`);
-  const text = await response.text();
-  const rows = [];
-  for (const line of text.split('\n')) {
-    if (!line.trim()) continue;
-    try {
-      const row = JSON.parse(line);
-      if (row && row.event === 'message') rows.push(row);
-    } catch {
-      // Ignore malformed relay lines.
-    }
-  }
-  return rows;
-}
-
-async function relayPublish(payload) {
-  const response = await fetch(`${config.relay}/${encodeURIComponent(topic)}`, {
+async function handshakePost(path, payload) {
+  return fetchJson(handshakeUrl(path), {
     method: 'POST',
     body: JSON.stringify(payload),
-    headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
-    cache: 'no-store', credentials: 'omit', referrerPolicy: 'no-referrer',
+    headers: { 'Content-Type': 'application/json' },
   });
-  if (!response.ok) throw new Error(`Relay publish failed (HTTP ${response.status}).`);
 }
 
 async function showCommand(clear) {
   const text = SessionCrypto.utf8Decode(clear).trim();
   let command = text;
   // Automatic-session runs seal a JSON document so the local watcher can read
-  // the relay URL and token without parsing the shell command.
+  // the tunnel URL and token without parsing the shell command.
   try {
     const document = JSON.parse(text);
     if (document && typeof document.command === 'string') {
@@ -140,7 +144,7 @@ async function showCommand(clear) {
   document.getElementById('command-panel').classList.remove('hidden');
   unlocked = true;
   setBusy(false);
-  stopEvents();
+  stopPolling();
   status('Unlocked. Copy the command and run it on the remote machine.', 'success');
   payloadState('Session ready.');
 }
@@ -154,63 +158,79 @@ async function tryCommand(key, sealed) {
   return true;
 }
 
-async function handleMessage(message) {
-  if (!message || typeof message.t !== 'string') return;
-  if (message.t === 'pub' && typeof message.key === 'string') {
-    if (message.key !== publicKey) {
-      status('Ignoring an unexpected session key from the relay.', 'error');
-      return;
-    }
+function handleState(message) {
+  if (!message || message.t !== 'status') return;
+  const state = message.state;
+  if (state === 'waiting') {
     runnerSeen = true;
     if (!unlocked) {
       status('');
       payloadState('Session ready. Enter the passphrase once.');
     }
-    return;
-  }
-  if (message.t === 'status') {
-    if (message.state === 'accepted' && message.id === attemptId) {
-      status('Passphrase accepted. Starting the session…', 'success');
-      payloadState('The runner is starting the session…');
-    } else if (message.state === 'rejected' && message.id === attemptId) {
+  } else if (state === 'accepted') {
+    runnerSeen = true;
+    if (!unlocked) {
+      if (attemptId && message.id === attemptId) {
+        status('Passphrase accepted. Starting the session…', 'success');
+        payloadState('The runner is starting the session…');
+      } else {
+        payloadState('The runner is starting the session…');
+      }
+    }
+  } else if (state === 'rejected') {
+    if (attemptId && message.id === attemptId) {
       vaultKey = null;
-      attemptId = null;
       setBusy(false);
       status('Incorrect passphrase. Try again.', 'error');
       payloadState('The runner rejected the passphrase.');
-    } else if (message.state === 'ready') {
-      if (!unlocked) payloadState('Session ready. Waiting for the encrypted command…');
-    } else if (message.state === 'timeout') {
-      stopEvents();
-      setBusy(false);
-      status('The session timed out. Start the workflow again.', 'error');
-    } else if (message.state === 'locked') {
-      stopEvents();
-      setBusy(false);
-      status('Too many attempts. Start the workflow again.', 'error');
+    } else if (!unlocked) {
+      status('');
+      payloadState('Session ready. Enter the passphrase once.');
     }
-    return;
-  }
-  if (message.t === 'cmd' && message.cmd && vaultKey && !unlocked) {
-    try {
-      await tryCommand(vaultKey, message.cmd);
-    } catch {
-      // The key has not been accepted yet, or the command is not for this link.
-    }
+  } else if (state === 'ready') {
+    runnerSeen = true;
+    if (!unlocked) payloadState('Session ready. Waiting for the encrypted command…');
+  } else if (state === 'timeout') {
+    stopPolling();
+    setBusy(false);
+    status('The session timed out. Start the workflow again.', 'error');
+    payloadState('The runner stopped waiting for the passphrase.');
+  } else if (state === 'locked') {
+    stopPolling();
+    setBusy(false);
+    status('Too many attempts. Start the workflow again.', 'error');
+    payloadState('The runner locked this session.');
   }
 }
 
 async function refresh() {
-  if (refreshing || !config || !topic) return;
+  if (refreshing || !endpoint || !topic) return;
   refreshing = true;
   try {
-    const rows = await relayMessages();
-    for (const row of rows) {
-      const id = row.id;
-      if (typeof id !== 'string' || seen.has(id)) continue;
-      seen.add(id);
-      await handleMessage(messagePayload(row));
+    const message = await handshakeGet('/handshake/command');
+    runnerSeen = true;
+    if (message && message.t === 'cmd' && message.cmd) {
+      if (vaultKey && !unlocked) {
+        try {
+          await tryCommand(vaultKey, message.cmd);
+        } catch {
+          vaultKey = null;
+          attemptId = null;
+          stopPolling();
+          setBusy(false);
+          status('Incorrect passphrase for this session.', 'error');
+          payloadState('The command could not be decrypted with this passphrase.');
+        }
+      } else if (!unlocked) {
+        payloadState('Session ready. Enter the passphrase once.');
+      }
+      return;
     }
+    if (message && message.t === 'status') {
+      handleState(message);
+    }
+  } catch {
+    // Keep the last visible state; the next poll retries.
   } finally {
     refreshing = false;
   }
@@ -233,75 +253,89 @@ function stopPolling() {
   }
 }
 
-function connectEvents() {
-  if (eventSource || !config || !topic || unlocked) return;
-  if (typeof EventSource !== 'function') {
-    startPolling();
-    return;
-  }
-  startPolling(FALLBACK_MS);
-  eventSource = new EventSource(
-    `${config.relay}/${encodeURIComponent(topic)}/sse?since=all`,
-  );
-  eventSource.addEventListener('open', () => {
-    stopPolling();
-  });
-  eventSource.addEventListener('message', (event) => {
-    let row = null;
-    try {
-      row = JSON.parse(event.data);
-    } catch {
-      return;
-    }
-    if (!row || row.event !== 'message') return;
-    const id = row.id;
-    if (typeof id !== 'string' || seen.has(id)) return;
-    seen.add(id);
-    handleMessage(messagePayload(row)).catch(() => {});
-  });
-  eventSource.addEventListener('error', () => {
-    startPolling(SSE_RETRY_MS);
-  });
-}
-
-function stopEvents() {
-  if (eventSource) {
-    eventSource.close();
-    eventSource = null;
-  }
-  stopPolling();
-}
-
 async function unlock(password) {
   if (!publicKey) throw new Error('This link is missing its session key.');
   if (password.length < 16) throw new Error('The passphrase must be at least 16 characters.');
   const key = await SessionCrypto.deriveKey(password, meta.salt, meta.iterations);
+  attemptId = null;
 
-  let sawCommand = false;
-  const rows = await relayMessages();
-  for (const row of rows) {
-    const message = messagePayload(row);
-    if (message && message.t === 'cmd' && message.cmd) {
-      sawCommand = true;
-      try {
-        await tryCommand(key, message.cmd);
-        return;
-      } catch {
-        // The command is already published, so the session has been unlocked.
-      }
+  let message;
+  try {
+    message = await withRetry(() => handshakeGet('/handshake/command'));
+  } catch {
+    throw new Error('Could not reach the session runner. Try again.');
+  }
+  if (message && message.t === 'cmd' && message.cmd) {
+    try {
+      await tryCommand(key, message.cmd);
+      return;
+    } catch {
+      throw new Error('Incorrect passphrase for this session.');
     }
   }
-  if (sawCommand) throw new Error('Incorrect passphrase for this session.');
+  if (message && message.t === 'status') {
+    handleState(message);
+    if (message.state === 'timeout') {
+      throw new Error('The session timed out. Start the workflow again.');
+    }
+    if (message.state === 'locked') {
+      throw new Error('Too many attempts. Start the workflow again.');
+    }
+    if (message.state === 'accepted' || message.state === 'ready') {
+      vaultKey = key;
+      attemptId = null;
+      status('Passphrase accepted. Starting the session…', 'success');
+      payloadState('The runner is starting the session…');
+      startPolling();
+      return;
+    }
+  }
 
   vaultKey = key;
   attemptId = SessionCrypto.randomHex(12);
   const wrapped = await SessionCrypto.rsaEncrypt(publicKey, key);
-  await relayPublish({
-    t: 'key', v: 1, id: attemptId, key: SessionCrypto.toBase64(wrapped),
-  });
-  status('Passphrase sent. Waiting for the runner to accept it…');
-  payloadState('The runner is checking the passphrase…');
-  connectEvents();
+  let result;
+  try {
+    result = await withRetry(() => handshakePost('/handshake/key', {
+      t: 'key', v: 1, id: attemptId, key: SessionCrypto.toBase64(wrapped),
+    }));
+  } catch {
+    vaultKey = null;
+    attemptId = null;
+    throw new Error('Could not send the passphrase to the runner. Try again.');
+  }
+  if (result && result.accepted === true) {
+    status('Passphrase accepted. Starting the session…', 'success');
+    payloadState('The runner is starting the session…');
+    startPolling();
+    return;
+  }
+  if (result && result.state === 'rejected') {
+    vaultKey = null;
+    throw new Error('Incorrect passphrase. Try again.');
+  }
+  if (result && result.state === 'locked') {
+    vaultKey = null;
+    attemptId = null;
+    stopPolling();
+    throw new Error('Too many attempts. Start the workflow again.');
+  }
+  if (result && result.state === 'timeout') {
+    vaultKey = null;
+    attemptId = null;
+    stopPolling();
+    throw new Error('The session timed out. Start the workflow again.');
+  }
+  if (result && result.state === 'accepted') {
+    attemptId = null;
+    status('Passphrase accepted. Starting the session…', 'success');
+    payloadState('The runner is starting the session…');
+    startPolling();
+    return;
+  }
+  vaultKey = null;
+  attemptId = null;
+  throw new Error('The runner rejected the passphrase.');
 }
 
 async function load() {
@@ -310,13 +344,14 @@ async function load() {
     const link = parseLink();
     topic = link.topic;
     publicKey = link.publicKey;
+    endpoint = link.endpoint;
     meta = validateMeta(await fetchJson('vault.json'));
-    config = validateConfig(await fetchJson('config.json'));
     await SessionCrypto.validatePublicKey(publicKey);
+    status('');
     payloadState('Connecting to the session…');
     await refresh();
     if (!runnerSeen) payloadState('Waiting for the session to start…');
-    connectEvents();
+    startPolling();
     setBusy(false);
   } catch (error) {
     const message = error.message || 'Could not load this session.';
@@ -360,7 +395,7 @@ document.getElementById('clear').addEventListener('click', () => {
   vaultKey = null;
   attemptId = null;
   unlocked = false;
-  stopEvents();
+  stopPolling();
   setBusy(false);
   status('Command cleared from this page.');
   payloadState('Enter the passphrase again to unlock the session.');

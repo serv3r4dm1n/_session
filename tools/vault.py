@@ -3,7 +3,7 @@
 
 The vault is encrypted with a key derived from the repository passphrase.
 The browser derives the same key, wraps it to the waiting runner with RSA-OAEP,
-and the runner uses it to open the vault.  The relay only ever sees ciphertext.
+and the runner uses it to open the vault.  Only ciphertext is sent during the direct handshake.
 """
 from __future__ import annotations
 

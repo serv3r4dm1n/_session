@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="referrer" content="no-referrer">
   <meta name="robots" content="noindex, nofollow">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self' https://ntfy.envs.net; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self' https://session.ycr2.de.eu.org https://*.trycloudflare.com; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'">
   <title>Secure session</title>
   <link rel="stylesheet" href="style.css">
   <script src="crypto.js" defer></script>
@@ -16,7 +16,7 @@
     <header>
       <p class="eyebrow">SECURE SESSION</p>
       <h1>Unlock the session</h1>
-      <p class="lede">Enter the session passphrase once. The command is decrypted locally in your browser; the passphrase is never sent to the relay.</p>
+      <p class="lede">Enter the session passphrase once. The command is decrypted locally in your browser; the passphrase is never sent to the server.</p>
     </header>
 
     <section class="panel" aria-labelledby="unlock-title">
@@ -50,7 +50,7 @@
         <li>Enter the passphrase and copy the decrypted command.</li>
         <li>Run it on the remote machine and keep the workflow active while the session is in use.</li>
       </ol>
-      <p>This page is static. It is not redeployed for each session; the browser and the waiting runner communicate through an encrypted relay channel.</p>
+      <p>This page is static. It is not redeployed for each session; the browser and the waiting runner communicate directly through the session's encrypted handshake channel.</p>
       <p class="small">Cancel the workflow to end the session. Starting a new run replaces the previous session.</p>
     </section>
     <footer>End-to-end encrypted handoff · local decryption · no analytics</footer>

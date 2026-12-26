@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Rendezvous between the static unlock page and the waiting runner.
+"""Direct handshake between the static unlock page and the waiting runner.
 
-The runner keeps its ephemeral RSA public key in the session link, so a relay
-observer cannot substitute a key.  The browser wraps the vault key to that key
-and the runner opens the vault.  Only ciphertext and public data reach the relay.
+The runner exposes a small HTTPS handshake API through its Cloudflare tunnel.
+The browser pins the ephemeral RSA public key from the session link, wraps the
+vault key to that key, and receives the sealed command over the same direct
+connection.  No third-party message relay or per-session topic is needed.
 """
 from __future__ import annotations
 
 import argparse
+import asyncio
 import base64
 import json
 import os
@@ -16,9 +18,8 @@ import secrets
 import subprocess
 import sys
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -28,28 +29,37 @@ except ImportError:  # running as a plain script
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import vault  # type: ignore[no-redef]
 
-DEFAULT_RELAY = "https://ntfy.envs.net"
-POLL_SECONDS = 10
 MAX_ATTEMPTS = 50
-USER_AGENT = "secure-session/1"
+MAX_REQUEST = 16_384
 TOPIC_RE = re.compile(r"^[a-z0-9_-]{8,64}$")
 NONCE_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 
+CORS_HEADERS = (
+    "Access-Control-Allow-Origin: *\r\n"
+    "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+    "Access-Control-Allow-Headers: Content-Type\r\n"
+    "Cache-Control: no-store\r\n"
+)
+
 
 class SessionError(Exception):
-    """Relay or session failure."""
+    """Handshake or session failure."""
 
 
-def relay_for(work_dir: Path, explicit: str | None) -> str:
-    if explicit:
-        return explicit.rstrip("/")
+def write_text_atomic(path: Path, text: str, mode: int = 0o600) -> None:
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
     try:
-        value = (work_dir / "relay").read_text(encoding="utf-8").strip()
-        if value:
-            return value.rstrip("/")
-    except OSError:
-        pass
-    return os.environ.get("RELAY_URL", DEFAULT_RELAY).rstrip("/")
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temporary, mode)
+        os.replace(temporary, path)
+    except Exception:
+        with suppress(OSError):
+            temporary.unlink()
+        raise
 
 
 def topic_for(work_dir: Path) -> str:
@@ -57,93 +67,27 @@ def topic_for(work_dir: Path) -> str:
         topic = (work_dir / "topic").read_text(encoding="utf-8").strip()
     except OSError as exc:
         raise SessionError("session is not initialized") from exc
-    if not topic or any(character not in "abcdefghijklmnopqrstuvwxyz0123456789-_" for character in topic):
+    if not topic or not TOPIC_RE.fullmatch(topic):
         raise SessionError("invalid session topic")
     return topic
 
 
-def publish(topic: str, payload: dict[str, Any], relay: str) -> str:
-    body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-    last_error: Exception | None = None
-    delays = (2, 5, 10, 20, 30)
-    for attempt, delay in enumerate(delays):
-        request = urllib.request.Request(
-            f"{relay}/{topic}",
-            data=body,
-            method="POST",
-            headers={"Content-Type": "text/plain; charset=utf-8", "User-Agent": USER_AGENT},
-        )
-        try:
-            with urllib.request.urlopen(request, timeout=20) as response:
-                raw = response.read()
-        except urllib.error.HTTPError as exc:
-            detail = ""
-            try:
-                detail = exc.read().decode("utf-8", "replace").strip()[:200]
-            except Exception:
-                pass
-            last_error = SessionError(
-                f"relay returned HTTP {exc.code}" + (f": {detail}" if detail else "")
-            )
-            if exc.code not in (408, 425, 429) and exc.code < 500:
-                break
-        except (urllib.error.URLError, OSError) as exc:
-            last_error = exc
-        else:
-            try:
-                return str(json.loads(raw.decode("utf-8")).get("id", ""))
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                return ""
-        if attempt + 1 < len(delays):
-            time.sleep(delay)
-    raise SessionError(f"could not publish to the relay: {last_error}") from last_error
-
-
-def status_best_effort(topic: str, payload: dict[str, Any], relay: str) -> None:
-    try:
-        publish(topic, payload, relay)
-    except SessionError:
-        pass
-
-
-def fetch(topic: str, relay: str) -> list[dict[str, Any]]:
-    query = urllib.parse.urlencode({"poll": "1", "since": "all"})
-    request = urllib.request.Request(
-        f"{relay}/{topic}/json?{query}",
-        headers={"User-Agent": USER_AGENT},
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=30) as response:
-            raw = response.read().decode("utf-8", "replace")
-    except urllib.error.HTTPError as exc:
-        if exc.code == 404:
-            return []
-        raise SessionError("could not read from the relay") from exc
-    except (urllib.error.URLError, OSError) as exc:
-        raise SessionError("could not read from the relay") from exc
-    rows: list[dict[str, Any]] = []
-    for line in raw.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            value = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(value, dict) and value.get("event") == "message":
-            rows.append(value)
-    return rows
-
-
-def message_json(row: dict[str, Any]) -> dict[str, Any] | None:
-    body = row.get("message")
-    if not isinstance(body, str):
-        return None
-    try:
-        value = json.loads(body)
-    except json.JSONDecodeError:
-        return None
-    return value if isinstance(value, dict) else None
+def normalize_public_url(value: str) -> str:
+    raw = (value or "").strip()
+    if not raw:
+        raise SessionError("missing public URL")
+    parsed = urllib.parse.urlsplit(raw)
+    if (
+        parsed.scheme != "https"
+        or not parsed.hostname
+        or parsed.username
+        or parsed.password
+        or parsed.query
+        or parsed.fragment
+        or parsed.path not in ("", "/")
+    ):
+        raise SessionError("invalid public URL")
+    return f"https://{parsed.netloc}"
 
 
 def rsa_generate(private_path: Path) -> tuple[str, str]:
@@ -199,7 +143,6 @@ def rsa_decrypt(private_path: Path, ciphertext: bytes) -> bytes:
 
 def init_session(
     work_dir: Path,
-    relay: str,
     topic_override: str | None = None,
     nonce: str | None = None,
 ) -> str:
@@ -218,91 +161,49 @@ def init_session(
     if nonce and not NONCE_RE.fullmatch(nonce):
         raise SessionError("invalid handshake nonce")
     (work_dir / "topic").write_text(topic + "\n", encoding="utf-8")
-    (work_dir / "relay").write_text(relay + "\n", encoding="utf-8")
     (work_dir / "started").write_text(str(int(time.time())) + "\n", encoding="utf-8")
     private_path = work_dir / "private.pem"
     public_b64, public_url = rsa_generate(private_path)
     (work_dir / "public.b64").write_text(public_b64 + "\n", encoding="utf-8")
     (work_dir / "public.url").write_text(public_url + "\n", encoding="utf-8")
-    if nonce:
-        handshake = {
-            "format": "secure-session-handshake",
-            "version": 1,
-            "topic": topic,
-            "nonce": nonce,
-            "public_key": public_url,
-        }
-        (work_dir / "handshake.json").write_text(
-            json.dumps(handshake, separators=(",", ":")) + "\n", encoding="utf-8"
-        )
-    publish(topic, {"t": "pub", "v": 1, "key": public_b64}, relay)
-    status_best_effort(topic, {"t": "status", "v": 1, "state": "waiting"}, relay)
+    handshake = {
+        "format": "secure-session-handshake",
+        "version": 1,
+        "topic": topic,
+        "nonce": nonce,
+        "public_key": public_url,
+    }
+    write_text_atomic(
+        work_dir / "handshake.json",
+        json.dumps(handshake, separators=(",", ":")) + "\n",
+    )
     return topic
 
 
-def wait_for_key(work_dir: Path, vault_path: Path, timeout: int, relay: str) -> None:
-    topic = topic_for(work_dir)
-    private_path = work_dir / "private.pem"
-    if not private_path.is_file():
-        raise SessionError("session key is missing")
-    deadline = time.time() + timeout
-    seen: set[str] = set()
-    attempts = 0
-    print("Waiting for passphrase...", flush=True)
-    while time.time() < deadline:
-        try:
-            rows = fetch(topic, relay)
-        except SessionError:
-            time.sleep(POLL_SECONDS)
-            continue
-        for row in rows:
-            message_id = row.get("id")
-            if not isinstance(message_id, str) or not message_id or message_id in seen:
-                continue
-            seen.add(message_id)
-            message = message_json(row)
-            if not message or message.get("t") != "key":
-                continue
-            attempts += 1
-            attempt_id = str(message.get("id", ""))
-            if attempts > MAX_ATTEMPTS:
-                status_best_effort(topic, {"t": "status", "v": 1, "state": "locked"}, relay)
-                raise SessionError("too many passphrase attempts")
-            try:
-                wrapped = vault.b64d(message.get("key"), "session key")
-                key = rsa_decrypt(private_path, wrapped)
-                vault.open_vault(vault_path, key=key)
-            except Exception:
-                status_best_effort(
-                    topic,
-                    {"t": "status", "v": 1, "state": "rejected", "id": attempt_id},
-                    relay,
-                )
-                continue
-            (work_dir / "vault.key").write_text(vault.b64u(key) + "\n", encoding="utf-8")
-            try:
-                os.chmod(work_dir / "vault.key", 0o600)
-            except OSError:
-                pass
-            (work_dir / "accepted").write_text(attempt_id + "\n", encoding="utf-8")
-            status_best_effort(
-                topic,
-                {"t": "status", "v": 1, "state": "accepted", "id": attempt_id},
-                relay,
-            )
-            try:
-                private_path.unlink()
-            except OSError:
-                pass
-            print("Passphrase accepted.", flush=True)
-            return
-        time.sleep(POLL_SECONDS)
-    status_best_effort(topic, {"t": "status", "v": 1, "state": "timeout"}, relay)
-    raise SessionError("timed out waiting for the passphrase")
+def set_handshake_url(work_dir: Path, url: str) -> str:
+    normalized = normalize_public_url(url)
+    handshake_path = work_dir / "handshake.json"
+    try:
+        handshake = json.loads(handshake_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        handshake = {
+            "format": "secure-session-handshake",
+            "version": 1,
+            "topic": topic_for(work_dir),
+            "nonce": "",
+            "public_key": (work_dir / "public.url").read_text(encoding="utf-8").strip(),
+        }
+    if not isinstance(handshake, dict):
+        raise SessionError("invalid handshake file")
+    handshake["url"] = normalized
+    write_text_atomic(
+        handshake_path,
+        json.dumps(handshake, separators=(",", ":")) + "\n",
+    )
+    return normalized
 
 
-def publish_command(work_dir: Path, command_file: Path, relay: str) -> None:
-    topic = topic_for(work_dir)
+def publish_command(work_dir: Path, command_file: Path) -> None:
     try:
         key = vault.b64ud((work_dir / "vault.key").read_text(encoding="ascii").strip())
     except OSError as exc:
@@ -316,41 +217,344 @@ def publish_command(work_dir: Path, command_file: Path, relay: str) -> None:
     sealed = vault.seal_bytes(
         key, command, vault.COMMAND_DOMAIN, fmt=vault.COMMAND_FORMAT
     )
-    publish(topic, {"t": "cmd", "v": 1, "cmd": sealed}, relay)
-    status_best_effort(topic, {"t": "status", "v": 1, "state": "ready"}, relay)
+    write_text_atomic(
+        work_dir / "command.json",
+        json.dumps(sealed, separators=(",", ":")) + "\n",
+    )
 
 
-def publish_status(work_dir: Path, state: str, relay: str, attempt_id: str | None) -> None:
-    topic = topic_for(work_dir)
-    payload: dict[str, Any] = {"t": "status", "v": 1, "state": state}
-    if attempt_id:
-        payload["id"] = attempt_id
-    status_best_effort(topic, payload, relay)
+async def send_json(
+    writer: asyncio.StreamWriter,
+    status: int,
+    payload: dict[str, Any] | None = None,
+) -> None:
+    reasons = {
+        200: "OK",
+        204: "No Content",
+        400: "Bad Request",
+        404: "Not Found",
+        405: "Method Not Allowed",
+        413: "Payload Too Large",
+        503: "Service Unavailable",
+    }
+    body = b"" if payload is None else json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    headers = (
+        f"HTTP/1.1 {status} {reasons.get(status, 'OK')}\r\n"
+        "Content-Type: application/json; charset=utf-8\r\n"
+        f"Content-Length: {len(body)}\r\n"
+        "Connection: close\r\n"
+        + CORS_HEADERS
+        + "\r\n"
+    )
+    writer.write(headers.encode("ascii") + body)
+    await writer.drain()
+
+
+async def proxy_connection(
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+    raw_headers: bytes,
+    tunnel_port: int,
+) -> None:
+    try:
+        upstream_reader, upstream_writer = await asyncio.wait_for(
+            asyncio.open_connection("127.0.0.1", tunnel_port), 8
+        )
+    except (OSError, asyncio.TimeoutError):
+        await send_json(writer, 503, {"error": "tunnel is not ready"})
+        return
+    try:
+        upstream_writer.write(raw_headers)
+        await upstream_writer.drain()
+
+        async def pipe(
+            source: asyncio.StreamReader, destination: asyncio.StreamWriter
+        ) -> None:
+            try:
+                while True:
+                    chunk = await source.read(65_536)
+                    if not chunk:
+                        break
+                    destination.write(chunk)
+                    await destination.drain()
+            except (ConnectionError, OSError, asyncio.CancelledError):
+                pass
+            finally:
+                with suppress(Exception):
+                    if destination.can_write_eof():
+                        destination.write_eof()
+
+        tasks = [
+            asyncio.create_task(pipe(reader, upstream_writer)),
+            asyncio.create_task(pipe(upstream_reader, writer)),
+        ]
+        done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+    finally:
+        with suppress(Exception):
+            upstream_writer.close()
+            await upstream_writer.wait_closed()
+
+
+class HandshakeServer:
+    def __init__(
+        self,
+        work_dir: Path,
+        vault_path: Path,
+        tunnel_port: int,
+        timeout: int,
+    ) -> None:
+        self.work_dir = work_dir
+        self.vault_path = vault_path
+        self.tunnel_port = tunnel_port
+        self.timeout = timeout
+        self.topic = topic_for(work_dir)
+        self.private_path = work_dir / "private.pem"
+        self.vault_key_path = work_dir / "vault.key"
+        self.accepted_path = work_dir / "accepted"
+        self.command_path = work_dir / "command.json"
+        self.state = "waiting"
+        self.accepted_id = ""
+        self.rejected_id = ""
+        self.attempts: set[str] = set()
+        self.lock = asyncio.Lock()
+        self.timeout_task: asyncio.Task[None] | None = None
+
+    def current_state(self) -> str:
+        if self.command_path.is_file():
+            return "ready"
+        if self.state == "waiting" and self.rejected_id:
+            return "rejected"
+        return self.state
+
+    def status_payload(self) -> dict[str, Any]:
+        state = self.current_state()
+        payload: dict[str, Any] = {"t": "status", "v": 1, "state": state}
+        if state in ("accepted", "ready") and self.accepted_id:
+            payload["id"] = self.accepted_id
+        elif state == "rejected" and self.rejected_id:
+            payload["id"] = self.rejected_id
+        return payload
+
+    def command_payload(self) -> dict[str, Any]:
+        try:
+            sealed = json.loads(self.command_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            sealed = None
+        if isinstance(sealed, dict):
+            return {"t": "cmd", "v": 1, "cmd": sealed}
+        return self.status_payload()
+
+    async def expire(self) -> None:
+        try:
+            await asyncio.sleep(self.timeout)
+        except asyncio.CancelledError:
+            return
+        async with self.lock:
+            if self.state == "waiting":
+                self.state = "timeout"
+                write_text_atomic(self.work_dir / "timeout", "1\n")
+                print("Timed out waiting for the passphrase.", flush=True)
+
+    def verify_key(self, encoded: str) -> bytes:
+        wrapped = vault.b64d(encoded, "session key")
+        key = rsa_decrypt(self.private_path, wrapped)
+        vault.open_vault(self.vault_path, key=key)
+        return key
+
+    def accept_key(self, key: bytes, attempt_id: str) -> None:
+        write_text_atomic(self.vault_key_path, vault.b64u(key) + "\n")
+        write_text_atomic(self.accepted_path, attempt_id + "\n")
+        with suppress(OSError):
+            self.private_path.unlink()
+        self.state = "accepted"
+        self.accepted_id = attempt_id
+        self.rejected_id = ""
+        if self.timeout_task is not None:
+            self.timeout_task.cancel()
+        print("Passphrase accepted.", flush=True)
+
+    async def handle_key(self, payload: dict[str, Any]) -> dict[str, Any]:
+        attempt_id = payload.get("id")
+        encoded = payload.get("key")
+        if not isinstance(attempt_id, str) or not NONCE_RE.fullmatch(attempt_id):
+            raise SessionError("invalid attempt id")
+        if not isinstance(encoded, str) or not encoded or len(encoded) > 4096:
+            raise SessionError("invalid session key")
+        async with self.lock:
+            if self.state in ("locked", "timeout"):
+                return {"accepted": False, "state": self.state}
+            if self.state == "accepted":
+                if attempt_id == self.accepted_id:
+                    return {
+                        "accepted": True,
+                        "state": "accepted",
+                        "id": self.accepted_id,
+                    }
+                return {
+                    "accepted": False,
+                    "state": "accepted",
+                    "id": self.accepted_id,
+                }
+            if attempt_id in self.attempts:
+                self.rejected_id = attempt_id
+                return {"accepted": False, "state": "rejected", "id": attempt_id}
+            if len(self.attempts) >= MAX_ATTEMPTS:
+                self.state = "locked"
+                write_text_atomic(self.work_dir / "locked", "1\n")
+                return {"accepted": False, "state": "locked"}
+            self.attempts.add(attempt_id)
+            try:
+                key = await asyncio.to_thread(self.verify_key, encoded)
+            except Exception:
+                self.rejected_id = attempt_id
+                return {"accepted": False, "state": "rejected", "id": attempt_id}
+            self.accept_key(key, attempt_id)
+            return {"accepted": True, "state": "accepted", "id": attempt_id}
+
+    async def handle_client(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        try:
+            raw_headers = await asyncio.wait_for(
+                reader.readuntil(b"\r\n\r\n"), 20
+            )
+            lines = raw_headers.decode("latin-1").split("\r\n")
+            method, target, _version = lines[0].split(" ", 2)
+            headers: dict[str, str] = {}
+            for line in lines[1:]:
+                if ":" in line:
+                    name, value = line.split(":", 1)
+                    headers[name.strip().lower()] = value.strip()
+            parsed = urllib.parse.urlsplit(target)
+            path = parsed.path
+            query = urllib.parse.parse_qs(parsed.query)
+
+            if path in (
+                "/handshake/status",
+                "/handshake/key",
+                "/handshake/command",
+            ):
+                if method == "OPTIONS":
+                    await send_json(writer, 204, None)
+                    return
+                if query.get("s", [""])[0] != self.topic:
+                    await send_json(writer, 404, {"error": "not found"})
+                    return
+                if path == "/handshake/status" and method == "GET":
+                    await send_json(writer, 200, self.status_payload())
+                    return
+                if path == "/handshake/command" and method == "GET":
+                    await send_json(writer, 200, self.command_payload())
+                    return
+                if path == "/handshake/key" and method == "POST":
+                    try:
+                        length = int(headers.get("content-length", "0"))
+                    except ValueError:
+                        await send_json(writer, 400, {"error": "bad request"})
+                        return
+                    if length <= 0:
+                        await send_json(writer, 400, {"error": "bad request"})
+                        return
+                    if length > MAX_REQUEST:
+                        await send_json(writer, 413, {"error": "payload too large"})
+                        return
+                    try:
+                        body = await asyncio.wait_for(reader.readexactly(length), 10)
+                        payload = json.loads(body.decode("utf-8"))
+                    except (asyncio.IncompleteReadError, asyncio.TimeoutError,
+                            UnicodeDecodeError, json.JSONDecodeError):
+                        await send_json(writer, 400, {"error": "bad request"})
+                        return
+                    if (
+                        not isinstance(payload, dict)
+                        or payload.get("t") != "key"
+                        or payload.get("v") != 1
+                    ):
+                        await send_json(writer, 400, {"error": "bad request"})
+                        return
+                    try:
+                        result = await self.handle_key(payload)
+                    except SessionError as exc:
+                        await send_json(writer, 400, {"error": str(exc)})
+                        return
+                    await send_json(writer, 200, result)
+                    return
+                await send_json(writer, 405, {"error": "method not allowed"})
+                return
+
+            if path == "/healthz" and method == "GET":
+                await send_json(writer, 200, {"ok": True})
+                return
+
+            await proxy_connection(reader, writer, raw_headers, self.tunnel_port)
+        except (
+            asyncio.IncompleteReadError,
+            asyncio.TimeoutError,
+            ConnectionError,
+            OSError,
+            ValueError,
+            UnicodeError,
+        ):
+            pass
+        except Exception as exc:
+            print(
+                f"handshake server error: {type(exc).__name__}: {exc}",
+                flush=True,
+            )
+        finally:
+            with suppress(Exception):
+                writer.close()
+                await writer.wait_closed()
+
+
+async def serve_handshake(
+    work_dir: Path,
+    vault_path: Path,
+    port: int,
+    tunnel_port: int,
+    timeout: int,
+) -> None:
+    server_state = HandshakeServer(work_dir, vault_path, tunnel_port, timeout)
+    server = await asyncio.start_server(
+        server_state.handle_client, "127.0.0.1", port
+    )
+    print(
+        f"handshake server listening on 127.0.0.1:{port}; "
+        f"tunnel backend 127.0.0.1:{tunnel_port}",
+        flush=True,
+    )
+    server_state.timeout_task = asyncio.create_task(server_state.expire())
+    async with server:
+        await server.serve_forever()
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--relay", help="relay base URL")
+    parser.add_argument("--relay", help=argparse.SUPPRESS)
     sub = parser.add_subparsers(dest="action", required=True)
 
-    init = sub.add_parser("init", help="create a session and publish its public key")
+    init = sub.add_parser("init", help="create a session key pair")
     init.add_argument("--work-dir", required=True)
-    init.add_argument("--topic", help="relay topic chosen by an automatic client")
+    init.add_argument("--topic", help="session id chosen by an automatic client")
     init.add_argument("--nonce", help="handshake nonce chosen by an automatic client")
 
-    wait = sub.add_parser("wait", help="wait for the browser to unlock the vault")
-    wait.add_argument("--work-dir", required=True)
-    wait.add_argument("--vault", required=True)
-    wait.add_argument("--timeout", type=int, default=1800)
+    set_url = sub.add_parser("set-url", help="record the public tunnel URL")
+    set_url.add_argument("--work-dir", required=True)
+    set_url.add_argument("--url", required=True)
 
-    command = sub.add_parser("publish-command", help="encrypt and publish the client command")
+    serve = sub.add_parser("serve", help="serve the direct handshake over the tunnel")
+    serve.add_argument("--work-dir", required=True)
+    serve.add_argument("--vault", required=True)
+    serve.add_argument("--port", type=int, default=18081)
+    serve.add_argument("--tunnel-port", type=int, default=18082)
+    serve.add_argument("--timeout", type=int, default=1800)
+
+    command = sub.add_parser("publish-command", help="encrypt and store the client command")
     command.add_argument("--work-dir", required=True)
     command.add_argument("--command-file", required=True)
-
-    status = sub.add_parser("status", help="publish a session status")
-    status.add_argument("--work-dir", required=True)
-    status.add_argument("--state", required=True)
-    status.add_argument("--id")
 
     return parser
 
@@ -358,18 +562,27 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> int:
     args = build_parser().parse_args()
     work_dir = Path(getattr(args, "work_dir", "."))
-    relay = relay_for(work_dir, args.relay)
     try:
         if args.action == "init":
-            topic = init_session(work_dir, relay, args.topic, args.nonce)
+            topic = init_session(work_dir, args.topic, args.nonce)
             print(f"Session initialized: {topic}")
-        elif args.action == "wait":
-            wait_for_key(work_dir, Path(args.vault), args.timeout, relay)
+        elif args.action == "set-url":
+            print(set_handshake_url(work_dir, args.url))
+        elif args.action == "serve":
+            asyncio.run(
+                serve_handshake(
+                    work_dir,
+                    Path(args.vault),
+                    args.port,
+                    args.tunnel_port,
+                    args.timeout,
+                )
+            )
         elif args.action == "publish-command":
-            publish_command(work_dir, Path(args.command_file), relay)
-            print("Encrypted command published.")
-        elif args.action == "status":
-            publish_status(work_dir, args.state, relay, args.id)
+            publish_command(work_dir, Path(args.command_file))
+            print("Encrypted command stored.")
+        return 0
+    except KeyboardInterrupt:
         return 0
     except SessionError as exc:
         print(f"session error: {exc}", file=sys.stderr)
