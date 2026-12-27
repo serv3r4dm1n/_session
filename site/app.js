@@ -2,12 +2,15 @@
 
 const COMMAND_FORMAT = 'secure-session-command';
 const COMMAND_DOMAIN = 'secure-session-command-v1\0';
+const ENDPOINT_FORMAT = 'secure-session-endpoint';
+const ENDPOINT_DOMAIN = 'secure-session-endpoint-v1\0';
 const POLL_MS = 2000;
 const RETRY_DELAY_MS = 800;
 
 let meta = null;
 let topic = null;
 let endpoint = null;
+let endpointSealed = null;
 let publicKey = null;
 let vaultKey = null;
 let attemptId = null;
@@ -60,6 +63,40 @@ async function withRetry(action) {
   throw lastError || new Error('Request failed.');
 }
 
+function normalizeEndpoint(rawEndpoint) {
+  let parsed;
+  try {
+    parsed = new URL(rawEndpoint);
+  } catch {
+    throw new Error('This link is missing its session endpoint. Open the link from the workflow run summary.');
+  }
+  if (
+    parsed.protocol !== 'https:' || parsed.username || parsed.password ||
+    parsed.search || parsed.hash || (parsed.pathname !== '/' && parsed.pathname !== '')
+  ) {
+    throw new Error('This link has an invalid session endpoint.');
+  }
+  return parsed.origin;
+}
+
+function decodeEndpointToken(encoded) {
+  let value;
+  try {
+    const raw = SessionCrypto.fromBase64Url(encoded);
+    value = JSON.parse(SessionCrypto.utf8Decode(raw));
+  } catch {
+    throw new Error('This link has an invalid session endpoint.');
+  }
+  if (
+    !value || value.format !== ENDPOINT_FORMAT || value.version !== 1 ||
+    typeof value.iv !== 'string' || typeof value.ciphertext !== 'string' ||
+    typeof value.tag !== 'string'
+  ) {
+    throw new Error('This link has an invalid session endpoint.');
+  }
+  return value;
+}
+
 function parseLink() {
   const params = new URLSearchParams(location.hash.replace(/^#/, ''));
   const value = params.get('s') || '';
@@ -74,23 +111,22 @@ function parseLink() {
   if (spki.length < 100 || spki.length > 1024) {
     throw new Error('This link has an invalid session key.');
   }
+  const sealed = params.get('e') || '';
   const rawEndpoint = params.get('u') || '';
-  let parsed;
-  try {
-    parsed = new URL(rawEndpoint);
-  } catch {
+  let endpoint = null;
+  let endpointSealed = null;
+  if (sealed) {
+    endpointSealed = decodeEndpointToken(sealed);
+  } else if (rawEndpoint) {
+    endpoint = normalizeEndpoint(rawEndpoint);
+  } else {
     throw new Error('This link is missing its session endpoint. Open the link from the workflow run summary.');
-  }
-  if (
-    parsed.protocol !== 'https:' || parsed.username || parsed.password ||
-    parsed.search || parsed.hash || (parsed.pathname !== '/' && parsed.pathname !== '')
-  ) {
-    throw new Error('This link has an invalid session endpoint.');
   }
   return {
     topic: value,
     publicKey: SessionCrypto.toBase64(spki),
-    endpoint: parsed.origin,
+    endpoint,
+    endpointSealed,
   };
 }
 
@@ -130,7 +166,7 @@ async function showCommand(clear) {
   const text = SessionCrypto.utf8Decode(clear).trim();
   let command = text;
   // Automatic-session runs seal a JSON document so the local watcher can read
-  // the tunnel URL and token without parsing the shell command.
+  // the session endpoint and token without parsing the shell command.
   try {
     const document = JSON.parse(text);
     if (document && typeof document.command === 'string') {
@@ -253,11 +289,31 @@ function stopPolling() {
   }
 }
 
+async function decryptEndpoint(key) {
+  try {
+    const clear = await SessionCrypto.openSealed(
+      key, endpointSealed, ENDPOINT_DOMAIN, ENDPOINT_FORMAT,
+    );
+    return normalizeEndpoint(SessionCrypto.utf8Decode(clear).trim());
+  } catch {
+    throw new Error('Incorrect passphrase for this session.');
+  }
+}
+
 async function unlock(password) {
   if (!publicKey) throw new Error('This link is missing its session key.');
   if (password.length < 16) throw new Error('The passphrase must be at least 16 characters.');
   const key = await SessionCrypto.deriveKey(password, meta.salt, meta.iterations);
   attemptId = null;
+  if (!endpoint) {
+    try {
+      endpoint = await decryptEndpoint(key);
+    } catch (error) {
+      vaultKey = null;
+      throw error;
+    }
+    status('Connecting to the session…');
+  }
 
   let message;
   try {
@@ -345,13 +401,18 @@ async function load() {
     topic = link.topic;
     publicKey = link.publicKey;
     endpoint = link.endpoint;
+    endpointSealed = link.endpointSealed;
     meta = validateMeta(await fetchJson('vault.json'));
     await SessionCrypto.validatePublicKey(publicKey);
     status('');
-    payloadState('Connecting to the session…');
-    await refresh();
-    if (!runnerSeen) payloadState('Waiting for the session to start…');
-    startPolling();
+    if (endpoint) {
+      payloadState('Connecting to the session…');
+      await refresh();
+      if (!runnerSeen) payloadState('Waiting for the session to start…');
+      startPolling();
+    } else {
+      payloadState('Enter the passphrase to connect to the waiting runner.');
+    }
     setBusy(false);
   } catch (error) {
     const message = error.message || 'Could not load this session.';

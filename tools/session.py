@@ -33,6 +33,8 @@ MAX_ATTEMPTS = 50
 MAX_REQUEST = 16_384
 TOPIC_RE = re.compile(r"^[a-z0-9_-]{8,64}$")
 NONCE_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+ENDPOINT_FORMAT = "secure-session-endpoint"
+ENDPOINT_DOMAIN = b"secure-session-endpoint-v1\x00"
 
 CORS_HEADERS = (
     "Access-Control-Allow-Origin: *\r\n"
@@ -180,8 +182,26 @@ def init_session(
     return topic
 
 
-def set_handshake_url(work_dir: Path, url: str) -> str:
+def seal_endpoint(key: bytes, url: str) -> dict[str, Any]:
     normalized = normalize_public_url(url)
+    try:
+        return vault.seal_bytes(
+            key,
+            normalized.encode("utf-8"),
+            ENDPOINT_DOMAIN,
+            fmt=ENDPOINT_FORMAT,
+        )
+    except vault.VaultError as exc:
+        raise SessionError("could not seal the public endpoint") from exc
+
+
+def endpoint_token(sealed: dict[str, Any]) -> str:
+    encoded = json.dumps(sealed, separators=(",", ":")).encode("utf-8")
+    return vault.b64u(encoded)
+
+
+def set_handshake_url(work_dir: Path, url: str, key: bytes) -> dict[str, Any]:
+    sealed = seal_endpoint(key, url)
     handshake_path = work_dir / "handshake.json"
     try:
         handshake = json.loads(handshake_path.read_text(encoding="utf-8"))
@@ -195,12 +215,13 @@ def set_handshake_url(work_dir: Path, url: str) -> str:
         }
     if not isinstance(handshake, dict):
         raise SessionError("invalid handshake file")
-    handshake["url"] = normalized
+    handshake.pop("url", None)
+    handshake["endpoint"] = sealed
     write_text_atomic(
         handshake_path,
         json.dumps(handshake, separators=(",", ":")) + "\n",
     )
-    return normalized
+    return sealed
 
 
 def publish_command(work_dir: Path, command_file: Path) -> None:
@@ -541,9 +562,10 @@ def build_parser() -> argparse.ArgumentParser:
     init.add_argument("--topic", help="session id chosen by an automatic client")
     init.add_argument("--nonce", help="handshake nonce chosen by an automatic client")
 
-    set_url = sub.add_parser("set-url", help="record the public tunnel URL")
+    set_url = sub.add_parser("set-url", help="seal the public tunnel endpoint")
     set_url.add_argument("--work-dir", required=True)
     set_url.add_argument("--url", required=True)
+    set_url.add_argument("--key-env", default="SESSION_VAULT_KEY")
 
     serve = sub.add_parser("serve", help="serve the direct handshake over the tunnel")
     serve.add_argument("--work-dir", required=True)
@@ -567,7 +589,12 @@ def main() -> int:
             topic = init_session(work_dir, args.topic, args.nonce)
             print(f"Session initialized: {topic}")
         elif args.action == "set-url":
-            print(set_handshake_url(work_dir, args.url))
+            key_text = os.environ.get(args.key_env, "").strip()
+            if not key_text:
+                raise SessionError("session key is not configured")
+            key = vault.b64ud(key_text)
+            sealed = set_handshake_url(work_dir, args.url, key)
+            print(endpoint_token(sealed))
         elif args.action == "serve":
             asyncio.run(
                 serve_handshake(
@@ -584,7 +611,7 @@ def main() -> int:
         return 0
     except KeyboardInterrupt:
         return 0
-    except SessionError as exc:
+    except (SessionError, vault.VaultError) as exc:
         print(f"session error: {exc}", file=sys.stderr)
         return 1
 

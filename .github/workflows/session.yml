@@ -65,15 +65,192 @@ jobs:
           fi
           python3 -m tools.session "${args[@]}"
 
+      - name: Route tunnel to configured endpoint
+        continue-on-error: true
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_TUNNEL_TOKEN: ${{ secrets.CLOUDFLARE_TUNNEL_TOKEN }}
+          SESSION_ENDPOINT: ${{ secrets.SESSION_ENDPOINT }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64
+          import json
+          import os
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          api_token = os.environ.get("CLOUDFLARE_API_TOKEN", "")
+          tunnel_token = os.environ.get("CLOUDFLARE_TUNNEL_TOKEN", "")
+          endpoint = os.environ.get("SESSION_ENDPOINT", "").strip()
+          if not api_token or not tunnel_token or not endpoint:
+              print("Tunnel routing update skipped.")
+              raise SystemExit(0)
+          parsed_endpoint = urllib.parse.urlsplit(endpoint)
+          hostname = parsed_endpoint.hostname
+          if (
+              parsed_endpoint.scheme != "https"
+              or not hostname
+              or parsed_endpoint.username
+              or parsed_endpoint.password
+              or parsed_endpoint.path not in ("", "/")
+              or parsed_endpoint.query
+              or parsed_endpoint.fragment
+          ):
+              print("Tunnel routing update skipped.")
+              raise SystemExit(0)
+          try:
+              pad = "=" * (-len(tunnel_token) % 4)
+              data = json.loads(base64.urlsafe_b64decode(tunnel_token + pad))
+              account = data["a"]
+              tunnel_id = data["t"]
+          except Exception:
+              raise SystemExit("Could not read the tunnel credentials.")
+
+          def request(path, method="GET", body=None):
+              req = urllib.request.Request(
+                  "https://api.cloudflare.com/client/v4" + path,
+                  data=None if body is None else json.dumps(body).encode("utf-8"),
+                  headers={
+                      "Authorization": "Bearer " + api_token,
+                      "Content-Type": "application/json",
+                  },
+                  method=method,
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as response:
+                      return response.status, json.loads(response.read().decode("utf-8"))
+              except urllib.error.HTTPError as exc:
+                  return exc.code, {"success": False}
+              except Exception:
+                  raise RuntimeError("Cloudflare request failed")
+
+          try:
+              status, zones_response = request("/zones?per_page=50")
+              if status != 200 or not zones_response.get("success"):
+                  raise RuntimeError("zone lookup failed")
+              zone = None
+              for candidate in zones_response.get("result") or []:
+                  name = candidate.get("name")
+                  if isinstance(name, str) and (hostname == name or hostname.endswith("." + name)):
+                      if zone is None or len(name) > len(zone.get("name", "")):
+                          zone = candidate
+              if not zone:
+                  raise RuntimeError("zone not found")
+              zone_id = zone["id"]
+              target = f"{tunnel_id}.cfargotunnel.com"
+
+              status, records_response = request(f"/zones/{zone_id}/dns_records?per_page=100")
+              if status != 200 or not records_response.get("success"):
+                  raise RuntimeError("DNS lookup failed")
+              records = records_response.get("result") or []
+              existing = next(
+                  (record for record in records if isinstance(record, dict) and record.get("name") == hostname),
+                  None,
+              )
+              record_body = {
+                  "type": "CNAME",
+                  "name": hostname,
+                  "content": target,
+                  "proxied": True,
+                  "ttl": 1,
+              }
+              if existing:
+                  status, dns_response = request(
+                      f"/zones/{zone_id}/dns_records/{existing['id']}",
+                      method="PUT",
+                      body=record_body,
+                  )
+              else:
+                  status, dns_response = request(
+                      f"/zones/{zone_id}/dns_records",
+                      method="POST",
+                      body=record_body,
+                  )
+              if status not in (200, 201) or not dns_response.get("success"):
+                  raise RuntimeError("DNS update failed")
+
+              status, current = request(
+                  f"/accounts/{account}/cfd_tunnel/{tunnel_id}/configurations"
+              )
+              if status != 200 or not current.get("success"):
+                  raise RuntimeError("tunnel configuration lookup failed")
+              config = (current.get("result") or {}).get("config")
+              if not isinstance(config, dict):
+                  config = {"warp-routing": {"enabled": False}}
+              config["ingress"] = [
+                  {"hostname": hostname, "service": "http://127.0.0.1:18081"},
+                  {"service": "http_status:404"},
+              ]
+              status, update_response = request(
+                  f"/accounts/{account}/cfd_tunnel/{tunnel_id}/configurations",
+                  method="PUT",
+                  body={"config": config},
+              )
+              if status != 200 or not update_response.get("success"):
+                  raise RuntimeError("tunnel configuration update failed")
+
+              for record in records:
+                  if not isinstance(record, dict):
+                      continue
+                  if record.get("name") == hostname:
+                      continue
+                  if record.get("type") != "CNAME" or record.get("content") != target:
+                      continue
+                  record_id = record.get("id")
+                  if not isinstance(record_id, str) or not record_id:
+                      continue
+                  status, deleted = request(
+                      f"/zones/{zone_id}/dns_records/{record_id}",
+                      method="DELETE",
+                  )
+                  if status != 200 or not deleted.get("success"):
+                      raise RuntimeError("stale DNS cleanup failed")
+          except RuntimeError:
+              raise SystemExit("Could not refresh tunnel routing.")
+          print("Tunnel routing updated for the configured endpoint.")
+          PY
+
       - name: Start direct handshake and public tunnel
         timeout-minutes: 10
         env:
           WORK: ${{ runner.temp }}/secure-session
           PAGES_URL_OVERRIDE: ${{ vars.PAGES_URL }}
           CLOUDFLARE_TUNNEL_TOKEN: ${{ secrets.CLOUDFLARE_TUNNEL_TOKEN }}
-          SESSION_PUBLIC_URL: ${{ vars.SESSION_PUBLIC_URL }}
+          SESSION_ENDPOINT: ${{ secrets.SESSION_ENDPOINT }}
+          SESSION_VAULT_KEY: ${{ secrets.SESSION_VAULT_KEY }}
         run: |
           set -euo pipefail
+          VAULT_KEY="${SESSION_VAULT_KEY:-}"
+          PUBLIC="${SESSION_ENDPOINT:-}"
+          unset SESSION_VAULT_KEY SESSION_ENDPOINT
+          if [[ -z "$VAULT_KEY" ]]; then
+            echo "The session vault key secret is not configured." >&2
+            exit 1
+          fi
+          PUBLIC="${PUBLIC%/}"
+          if [[ -n "$PUBLIC" ]]; then
+            echo "::add-mask::$PUBLIC"
+            echo "::add-mask::${PUBLIC#https://}"
+          fi
+
+          redact_endpoint() {
+            python3 - "$PUBLIC" <<'PY'
+          import re
+          import sys
+
+          endpoint = (sys.argv[1] if len(sys.argv) > 1 else "").rstrip("/")
+          host = endpoint.split("://", 1)[-1] if endpoint else ""
+          text = sys.stdin.read()
+          for value in sorted((endpoint, host), key=len, reverse=True):
+              if value:
+                  text = text.replace(value, "<redacted>")
+          text = re.sub(r"https://[a-z0-9-]+\.trycloudflare\.com", "https://<redacted>", text)
+          sys.stdout.write(text)
+          PY
+          }
+
           rm -f "$WORK/server.pid" "$WORK/cloudflared.pid" "$WORK/tunnel.pid"
 
           nohup python3 -m tools.session serve \
@@ -96,14 +273,16 @@ jobs:
             sleep 1
           done
           if [[ "$READY" -ne 1 ]]; then
-            tail -n 50 "$WORK/server.log" >&2 || true
+            tail -n 50 "$WORK/server.log" | redact_endpoint >&2 || true
             echo "The handshake server failed to start." >&2
             exit 1
           fi
 
-          PUBLIC="${SESSION_PUBLIC_URL:-https://session.ycr2.de.eu.org}"
-          PUBLIC="${PUBLIC%/}"
           if [[ -n "${CLOUDFLARE_TUNNEL_TOKEN:-}" ]]; then
+            if [[ -z "$PUBLIC" ]]; then
+              echo "The public endpoint secret is not configured." >&2
+              exit 1
+            fi
             echo "::add-mask::$CLOUDFLARE_TUNNEL_TOKEN"
             nohup env TUNNEL_TOKEN="$CLOUDFLARE_TUNNEL_TOKEN" "$WORK/cloudflared" tunnel \
               --no-autoupdate --protocol http2 run \
@@ -123,7 +302,7 @@ jobs:
               sleep 1
             done
             if [[ "$READY" -ne 1 ]]; then
-              tail -n 50 "$WORK/cloudflared.log" >&2 || true
+              tail -n 50 "$WORK/cloudflared.log" | redact_endpoint >&2 || true
               echo "The authenticated tunnel did not connect." >&2
               exit 1
             fi
@@ -147,6 +326,8 @@ jobs:
               echo "The public tunnel did not become ready." >&2
               exit 1
             fi
+            echo "::add-mask::$PUBLIC"
+            echo "::add-mask::${PUBLIC#https://}"
           fi
 
           READY=0
@@ -159,15 +340,17 @@ jobs:
             sleep 1
           done
           if [[ "$READY" -ne 1 ]]; then
-            tail -n 50 "$WORK/cloudflared.log" >&2 || true
-            tail -n 50 "$WORK/server.log" >&2 || true
-            echo "The public handshake endpoint is not reachable at $PUBLIC." >&2
+            tail -n 50 "$WORK/cloudflared.log" | redact_endpoint >&2 || true
+            tail -n 50 "$WORK/server.log" | redact_endpoint >&2 || true
+            echo "The public handshake endpoint is not reachable." >&2
             exit 1
           fi
 
-          PUBLIC="$(python3 -m tools.session set-url --work-dir "$WORK" --url "$PUBLIC")"
+          ENDPOINT_TOKEN="$(SESSION_VAULT_KEY="$VAULT_KEY" python3 -m tools.session set-url --work-dir "$WORK" --url "$PUBLIC")"
+          unset VAULT_KEY
+          umask 077
           printf '%s\n' "$PUBLIC" > "$WORK/public-url"
-          ENDPOINT_QUERY="$(python3 -c 'import sys,urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$PUBLIC")"
+          chmod 600 "$WORK/public-url"
           TOPIC="$(tr -d '\r\n' < "$WORK/topic")"
           PUBLIC_KEY="$(tr -d '\r\n' < "$WORK/public.url")"
           owner="${GITHUB_REPOSITORY%%/*}"
@@ -177,7 +360,7 @@ jobs:
           else
             PAGES_URL="https://$(printf '%s' "$owner" | tr '[:upper:]' '[:lower:]').github.io/$(printf '%s' "$repo" | tr '[:upper:]' '[:lower:]')/"
           fi
-          LINK="${PAGES_URL}#s=${TOPIC}&k=${PUBLIC_KEY}&u=${ENDPOINT_QUERY}"
+          LINK="${PAGES_URL}#s=${TOPIC}&k=${PUBLIC_KEY}&e=${ENDPOINT_TOKEN}"
           printf '%s\n' "$LINK" > "$WORK/link"
           {
             echo "## Waiting for password"
@@ -209,9 +392,27 @@ jobs:
           WORK="${WORK:?}"
           LINK="$(tr -d '\r\n' < "$WORK/link")"
           PUBLIC="$(tr -d '\r\n' < "$WORK/public-url")"
+          echo "::add-mask::$PUBLIC"
+          echo "::add-mask::${PUBLIC#https://}"
           SERVER_PID="$(cat "$WORK/server.pid")"
           CF_PID="$(cat "$WORK/cloudflared.pid")"
           TUNNEL_PID=""
+
+          redact_endpoint() {
+            python3 - "$PUBLIC" <<'PY'
+          import re
+          import sys
+
+          endpoint = (sys.argv[1] if len(sys.argv) > 1 else "").rstrip("/")
+          host = endpoint.split("://", 1)[-1] if endpoint else ""
+          text = sys.stdin.read()
+          for value in sorted((endpoint, host), key=len, reverse=True):
+              if value:
+                  text = text.replace(value, "<redacted>")
+          text = re.sub(r"https://[a-z0-9-]+\.trycloudflare\.com", "https://<redacted>", text)
+          sys.stdout.write(text)
+          PY
+          }
 
           cleanup() {
             status=$?
@@ -237,7 +438,7 @@ jobs:
               exit 1
             fi
             if ! kill -0 "$SERVER_PID" 2>/dev/null; then
-              cat "$WORK/server.log" >&2 || true
+              cat "$WORK/server.log" | redact_endpoint >&2 || true
               echo "The handshake server stopped unexpectedly." >&2
               exit 1
             fi
@@ -281,7 +482,7 @@ jobs:
             sleep 0.5
           done
           if [[ "$READY" -ne 1 ]]; then
-            cat "$WORK/tunnel.log" >&2 || true
+            cat "$WORK/tunnel.log" | redact_endpoint >&2 || true
             echo "The session service failed to start." >&2
             exit 1
           fi
@@ -362,5 +563,5 @@ jobs:
             sleep 10
           done
           echo "The session stopped unexpectedly." >&2
-          tail -n 30 "$WORK/server.log" "$WORK/tunnel.log" "$WORK/cloudflared.log" >&2 || true
+          tail -n 30 "$WORK/server.log" "$WORK/tunnel.log" "$WORK/cloudflared.log" | redact_endpoint >&2 || true
           exit 1

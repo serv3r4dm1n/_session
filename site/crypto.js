@@ -17,7 +17,8 @@
 
   function fromBase64Url(value) {
     const normalized = value.replace(/-/g, '+').replace(/_/g, '/');
-    return fromBase64(normalized + '='.repeat(-normalized.length % 4));
+    const padding = (4 - (normalized.length % 4)) % 4;
+    return fromBase64(normalized + '='.repeat(padding));
   }
 
   function toBase64Url(bytes) {
