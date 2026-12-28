@@ -341,11 +341,15 @@ jobs:
             fi
             echo "::add-mask::$PUBLIC"
             echo "::add-mask::${PUBLIC#https://}"
+            PUBLIC_HOST="${PUBLIC#https://}"
+            EDGE_IP="$(getent ahostsv4 trycloudflare.com 2>/dev/null | awk 'NR==1{print $1}')"
+            [[ -n "$EDGE_IP" ]] || EDGE_IP="104.16.230.132"
 
             READY=0
             STATUS=000
             for _ in $(seq 1 60); do
               STATUS="$(curl -4 -sS -o "$WORK/health.out" -w '%{http_code}' \
+                --resolve "${PUBLIC_HOST}:443:${EDGE_IP}" \
                 --connect-timeout 5 --max-time 10 "$PUBLIC/healthz" \
                 2>"$WORK/curl.err" || true)"
               if [[ "$STATUS" == "200" ]] && grep -q '"ok":true' "$WORK/health.out"; then
