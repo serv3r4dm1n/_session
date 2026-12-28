@@ -345,8 +345,9 @@ jobs:
             READY=0
             STATUS=000
             for _ in $(seq 1 60); do
-              STATUS="$(curl -sS -o "$WORK/health.out" -w '%{http_code}' \
-                --connect-timeout 5 --max-time 10 "$PUBLIC/healthz" 2>/dev/null || true)"
+              STATUS="$(curl -4 -sS -o "$WORK/health.out" -w '%{http_code}' \
+                --connect-timeout 5 --max-time 10 "$PUBLIC/healthz" \
+                2>"$WORK/curl.err" || true)"
               if [[ "$STATUS" == "200" ]] && grep -q '"ok":true' "$WORK/health.out"; then
                 READY=1
                 break
@@ -357,6 +358,8 @@ jobs:
               break
             fi
             echo "Attempt $attempt: the public handshake endpoint returned HTTP ${STATUS:-000}." >&2
+            echo "Attempt $attempt: curl error:"
+            tail -n 10 "$WORK/curl.err" | redact_endpoint >&2 || true
             echo "Attempt $attempt: cloudflared log:"
             sed -E 's#https://[a-z0-9-]+\.trycloudflare\.com#https://<redacted>#g' "$WORK/cloudflared.log" | tail -n 30 >&2 || true
             tail -n 30 "$WORK/server.log" | redact_endpoint >&2 || true
