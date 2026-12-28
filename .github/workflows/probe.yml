@@ -1,0 +1,75 @@
+name: Probe tunnel permissions
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Probe
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_TUNNEL_TOKEN: ${{ secrets.CLOUDFLARE_TUNNEL_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import base64, json, os, urllib.error, urllib.request
+
+          token = os.environ["CLOUDFLARE_API_TOKEN"]
+          raw = os.environ["CLOUDFLARE_TUNNEL_TOKEN"]
+          pad = "=" * (-len(raw) % 4)
+          data = json.loads(base64.urlsafe_b64decode(raw + pad))
+          account = data["a"]
+          tunnel_id = data["t"]
+
+          def call(path, method="GET", body=None):
+              req = urllib.request.Request(
+                  "https://api.cloudflare.com/client/v4" + path,
+                  data=None if body is None else json.dumps(body).encode(),
+                  headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"},
+                  method=method,
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as r:
+                      return r.status, json.loads(r.read().decode())
+              except urllib.error.HTTPError as exc:
+                  try:
+                      return exc.code, json.loads(exc.read().decode())
+                  except Exception:
+                      return exc.code, {}
+
+          def show(label, status, resp):
+              errors = [(e.get("code"), e.get("message")) for e in (resp.get("errors") or [])][:3]
+              result = resp.get("result")
+              keys = sorted(result.keys()) if isinstance(result, dict) else type(result).__name__
+              print(label, "status=", status, "success=", resp.get("success"), "errors=", errors, "keys=", keys)
+
+          status, resp = call(f"/accounts/{account}/cfd_tunnel/{tunnel_id}")
+          show("get-existing", status, resp)
+          status, resp = call(f"/accounts/{account}/cfd_tunnel?is_deleted=false&per_page=5")
+          show("list", status, resp)
+          name = "probe-" + os.environ.get("GITHUB_RUN_ID", "x")
+          status, resp = call(
+              f"/accounts/{account}/cfd_tunnel",
+              "POST",
+              {"name": name, "config_src": "cloudflare"},
+          )
+          show("create", status, resp)
+          created = (resp.get("result") or {}).get("id") if isinstance(resp.get("result"), dict) else None
+          has_token = bool((resp.get("result") or {}).get("token")) if isinstance(resp.get("result"), dict) else False
+          print("created-token-present=", has_token)
+          if created:
+              status, resp = call(
+                  f"/accounts/{account}/cfd_tunnel/{created}/token"
+              )
+              show("get-token", status, resp)
+              status, resp = call(
+                  f"/accounts/{account}/cfd_tunnel/{created}",
+                  "DELETE",
+              )
+              show("delete", status, resp)
+          PY
