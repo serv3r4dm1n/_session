@@ -246,7 +246,7 @@ jobs:
           PUBLIC=""
 
           redact_endpoint() {
-            python3 - "$PUBLIC" <<'PY'
+            python3 -c '
           import re
           import sys
 
@@ -258,7 +258,7 @@ jobs:
                   text = text.replace(value, "<redacted>")
           text = re.sub(r"https://[a-z0-9-]+\.trycloudflare\.com", "https://<redacted>", text)
           sys.stdout.write(text)
-          PY
+          ' "$PUBLIC"
           }
 
           rm -f "$WORK/server.pid" "$WORK/cloudflared.pid" "$WORK/tunnel.pid" \
@@ -306,41 +306,63 @@ jobs:
             exit 1
           fi
 
-          nohup "$WORK/cloudflared" tunnel \
-            --url "http://127.0.0.1:${HS_PORT}" --no-autoupdate \
-            </dev/null >"$WORK/cloudflared.log" 2>&1 &
-          CF_PID=$!
-          printf '%s\n' "$CF_PID" > "$WORK/cloudflared.pid"
-
+          CF_PID=""
           PUBLIC=""
-          for _ in $(seq 1 90); do
-            PUBLIC="$(grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' "$WORK/cloudflared.log" | head -n1 || true)"
-            [[ -n "$PUBLIC" ]] && break
-            if ! kill -0 "$CF_PID" 2>/dev/null; then
+          for attempt in $(seq 1 3); do
+            if [[ -n "$CF_PID" ]]; then
+              kill "$CF_PID" 2>/dev/null || true
+              for _ in $(seq 1 20); do
+                kill -0 "$CF_PID" 2>/dev/null || break
+                sleep 0.1
+              done
+              kill -9 "$CF_PID" 2>/dev/null || true
+              wait "$CF_PID" 2>/dev/null || true
+            fi
+            rm -f "$WORK/cloudflared.log"
+            nohup "$WORK/cloudflared" tunnel \
+              --url "http://127.0.0.1:${HS_PORT}" --no-autoupdate \
+              </dev/null >"$WORK/cloudflared.log" 2>&1 &
+            CF_PID=$!
+            printf '%s\n' "$CF_PID" > "$WORK/cloudflared.pid"
+
+            PUBLIC=""
+            for _ in $(seq 1 60); do
+              PUBLIC="$(grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' "$WORK/cloudflared.log" | head -n1 || true)"
+              [[ -n "$PUBLIC" ]] && break
+              if ! kill -0 "$CF_PID" 2>/dev/null; then
+                break
+              fi
+              sleep 1
+            done
+            if [[ -z "$PUBLIC" ]]; then
+              echo "Attempt $attempt: the public tunnel did not become ready." >&2
+              sed -E 's#https://[a-z0-9-]+\.trycloudflare\.com#https://<redacted>#g' "$WORK/cloudflared.log" | tail -n 30 >&2 || true
+              continue
+            fi
+            echo "::add-mask::$PUBLIC"
+            echo "::add-mask::${PUBLIC#https://}"
+
+            READY=0
+            STATUS=000
+            for _ in $(seq 1 60); do
+              STATUS="$(curl -sS -o "$WORK/health.out" -w '%{http_code}' \
+                --connect-timeout 5 --max-time 10 "$PUBLIC/healthz" 2>/dev/null || true)"
+              if [[ "$STATUS" == "200" ]] && grep -q '"ok":true' "$WORK/health.out"; then
+                READY=1
+                break
+              fi
+              sleep 1
+            done
+            if [[ "$READY" -eq 1 ]]; then
               break
             fi
-            sleep 1
+            echo "Attempt $attempt: the public handshake endpoint returned HTTP ${STATUS:-000}." >&2
+            echo "Attempt $attempt: cloudflared log:"
+            sed -E 's#https://[a-z0-9-]+\.trycloudflare\.com#https://<redacted>#g' "$WORK/cloudflared.log" | tail -n 30 >&2 || true
+            tail -n 30 "$WORK/server.log" | redact_endpoint >&2 || true
+            PUBLIC=""
           done
           if [[ -z "$PUBLIC" ]]; then
-            sed -E 's#https://[a-z0-9-]+\.trycloudflare\.com#https://<redacted>#g' "$WORK/cloudflared.log" | tail -n 50 >&2 || true
-            echo "The public tunnel did not become ready." >&2
-            exit 1
-          fi
-          echo "::add-mask::$PUBLIC"
-          echo "::add-mask::${PUBLIC#https://}"
-
-          READY=0
-          for _ in $(seq 1 120); do
-            if curl -fsS --connect-timeout 5 --max-time 10 \
-              "$PUBLIC/healthz" 2>/dev/null | grep -q '"ok":true'; then
-              READY=1
-              break
-            fi
-            sleep 1
-          done
-          if [[ "$READY" -ne 1 ]]; then
-            tail -n 50 "$WORK/cloudflared.log" | redact_endpoint >&2 || true
-            tail -n 50 "$WORK/server.log" | redact_endpoint >&2 || true
             echo "The public handshake endpoint is not reachable." >&2
             exit 1
           fi
@@ -401,7 +423,7 @@ jobs:
           TUNNEL_PID=""
 
           redact_endpoint() {
-            python3 - "$PUBLIC" <<'PY'
+            python3 -c '
           import re
           import sys
 
@@ -413,7 +435,7 @@ jobs:
                   text = text.replace(value, "<redacted>")
           text = re.sub(r"https://[a-z0-9-]+\.trycloudflare\.com", "https://<redacted>", text)
           sys.stdout.write(text)
-          PY
+          ' "$PUBLIC"
           }
 
           cleanup() {
